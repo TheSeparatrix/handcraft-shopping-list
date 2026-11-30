@@ -332,11 +332,17 @@ When `pycoalprocessing` is active, `tests/pyanodons` runs instead of the files t
 base-game numbers.
 
 **Player/GUI tests.** `tests/player.lua` needs a connected player with a character. In a
-headless run its tests return early and only print "skipped". Run them in the game instead:
-install `factorio-test` from the mod portal, start or load a single-player game, click
-**Tests** → "Reload mods and run tests". (`npx factorio-test run --graphics` does not work with
-the **Steam** build of Factorio: Steam relaunches the game without the test arguments.)
-FactorioTest refuses to run in multiplayer.
+headless run its tests return early and only print and log "skipped". Run them with graphics:
+
+```sh
+npx factorio-test run --graphics --factorio-path /path/to/factorio.app/Contents/MacOS/factorio
+```
+
+This needs a **standalone** Factorio (the download from factorio.com). The Steam build does not
+work: Steam relaunches the game without the test arguments. In graphics mode the game stays open
+after the run so you can look at the results; close it to end the command. Alternatively run
+them in a normal game: install `factorio-test` from the mod portal, load a single-player save,
+click **Tests** → "Reload mods and run tests". FactorioTest refuses to run in multiplayer.
 
 **CI.** `.github/workflows/test.yml` runs the suite on every push, for the base game and for
 Space Age, with the latest stable headless server. It needs the repository secrets

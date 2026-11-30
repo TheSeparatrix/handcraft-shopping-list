@@ -10,7 +10,9 @@ H.isolate()
 local function real_player()
   local player = game.get_player(1)
   if player and player.connected and player.character and player.character.valid then return player end
-  print("skipped: needs a connected player with a character (run in-game or with --graphics)")
+  local message = "skipped: needs a connected player with a character (run in-game or with --graphics)"
+  print(message)
+  log(message)
   return nil
 end
 
