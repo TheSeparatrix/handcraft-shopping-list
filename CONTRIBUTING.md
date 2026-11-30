@@ -4,7 +4,8 @@
 This document is for whoever works on the mod next. The player-facing description is in [README.md](README.md). The Factorio Lua API reference is at
 <https://lua-api.factorio.com/latest/>. The mod targets **Factorio 2.1** and was tested on
 **2.1.24/2.1.25**, both with the base game and with the Pyanodons modpack (pymodpack 3.1.0, with
-pyalienlife 3.1.9 and pycoalprocessing 3.1.9).
+pyalienlife 3.1.9 and pycoalprocessing 3.1.9). The 0.7.1 Mod Portal release was also tested
+by hand on Windows with Space Age, including a character on a space platform.
 
 Useful API pages:
 
