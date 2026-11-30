@@ -2,7 +2,7 @@
   "name": "handcraft-shopping-list",
   "version": "0.7.1",
   "title": "Handcraft Shopping List",
-  "author": "TheSeparatrix",
+  "author": "TheSeparatrix, TheMattDamien",
   "homepage": "https://github.com/TheSeparatrix/handcraft-shopping-list",
   "factorio_version": "2.1",
   "dependencies": [
