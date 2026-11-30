@@ -1,0 +1,12 @@
+{
+  "name": "handcraft-shopping-list",
+  "version": "0.7.1",
+  "title": "Handcraft Shopping List",
+  "author": "TheSeparatrix",
+  "homepage": "https://github.com/TheSeparatrix/handcraft-shopping-list",
+  "factorio_version": "2.1",
+  "dependencies": [
+    "base >= 2.1.24"
+  ],
+  "description": "Pin buildings/items you want to hand-craft and get one combined list of the raw materials to collect, with live inventory counts. Built with Pyanodons in mind."
+}

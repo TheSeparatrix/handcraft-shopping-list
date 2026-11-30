@@ -1,0 +1,14 @@
+{
+  "name": "handcraft-shopping-list-dev",
+  "private": true,
+  "description": "Development tooling for the Handcraft Shopping List Factorio mod (not part of the mod).",
+  "scripts": {
+    "test": "factorio-test run",
+    "test:space-age": "factorio-test run --mods space-age",
+    "test:gui": "factorio-test run --graphics",
+    "package": "node -e \"const v=require('./info.json'),n=v.name+'_'+v.version;require('child_process').execFileSync('git',['archive','--format=zip','--prefix='+v.name+'/','-o',n+'.zip','HEAD'],{stdio:'inherit'});console.log(n+'.zip')\""
+  },
+  "devDependencies": {
+    "factorio-test-cli": "^3.9.0"
+  }
+}

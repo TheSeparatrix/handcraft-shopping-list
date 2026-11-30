@@ -1,0 +1,49 @@
+name: Test
+
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # "" = base game only; "space-age" adds Space Age, Quality and Elevated Rails.
+        mods: ["", "space-age"]
+    name: test (${{ matrix.mods || 'base' }})
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Resolve Factorio version
+        id: factorio
+        run: echo "version=$(curl -fsSL https://factorio.com/api/latest-releases | jq -r .stable.headless)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        id: factorio-cache
+        with:
+          path: ~/factorio
+          key: factorio-headless-${{ steps.factorio.outputs.version }}
+      - name: Download Factorio headless
+        if: steps.factorio-cache.outputs.cache-hit != 'true'
+        run: curl -fsSL "https://factorio.com/get-download/${{ steps.factorio.outputs.version }}/headless/linux64" | tar -xJ -C ~
+      - run: echo ~/factorio/bin/x64 >> "$GITHUB_PATH"
+
+      - run: npm install --no-save factorio-test-cli
+
+      - uses: actions/cache@v6
+        with:
+          path: factorio-test-data-dir/mods/*.zip
+          key: factorio-mods-${{ hashFiles('factorio-test.lock.json') }}
+      - name: Install mods
+        # Downloads the factorio-test mod. Needs the repository secrets FACTORIO_USERNAME and
+        # FACTORIO_TOKEN (token from https://factorio.com/profile; a mod portal API key does
+        # not work). Secrets are not available to pull requests from forks.
+        run: npx factorio-test mods install --mod-path .
+        env:
+          FACTORIO_USERNAME: ${{ secrets.FACTORIO_USERNAME }}
+          FACTORIO_TOKEN: ${{ secrets.FACTORIO_TOKEN }}
+
+      - name: Run tests
+        run: npx factorio-test run --mod-path . ${{ matrix.mods && format('--mods {0}', matrix.mods) || '' }}

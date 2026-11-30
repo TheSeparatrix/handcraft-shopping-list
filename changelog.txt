@@ -1,0 +1,50 @@
+---------------------------------------------------------------------------------------------------
+Version: 0.7.1
+Date: 2026-11-25
+  Features:
+    - Alt+click an item, fluid or machine in the list to open it in Factoriopedia.
+  Changes:
+    - Every player has a personal list by default. Sharing one list per team is now the map setting "hsl-share-list" (default off). An existing shared list is copied to every player whose own list is empty.
+  Bugfixes:
+    - In map/remote view the list showed every material as missing until you returned to your character; inventory, craftable counts and crafting now always use the character.
+---------------------------------------------------------------------------------------------------
+Version: 0.7.0
+Date: 2026-11-24
+  Features:
+    - Items that cannot be hand-crafted are added to the list (to collect) instead of showing a warning, with a button showing the machine that makes them.
+    - Machine/hand buttons fold out a recipe's direct inputs, recursively; works on pinned items and on the Collect list. Unfolding applies everywhere and never changes the totals.
+    - Right-click a machine button to switch between alternative recipes.
+    - Hand-craftable entries can fold out their components.
+    - Status messages are also shown inside the window.
+  Bugfixes:
+    - Pressing P on a building in the zoomed-out map view now works (the game reports no hovered entity there; the building at the cursor position is used).
+---------------------------------------------------------------------------------------------------
+Version: 0.6.1
+Date: 2026-11-23
+  Bugfixes:
+    - Recipes with allow_decomposition = false are no longer broken down (e.g. Pyanodons sand-brick: stone bricks are listed instead of sand and rich clay).
+---------------------------------------------------------------------------------------------------
+Version: 0.6.0
+Date: 2026-11-23
+  Features:
+    - One combined material list across all pinned items.
+    - Intermediates already in the inventory are used first.
+    - Warning when a hovered item cannot be hand-crafted (no recipe, needs a machine, not unlocked).
+    - Shift+P adds 5, Alt+P removes 1, Ctrl+P and a top-left button toggle the window.
+    - Plus/minus/remove buttons, craft buttons and Craft all.
+    - Listed items are removed when their craft is queued and restored when it is cancelled (setting).
+    - Optional shared list per force (map setting).
+    - Optional intermediates view.
+    - English and German locale.
+  Bugfixes:
+    - Only the character's crafting categories are used; advanced-crafting etc. are no longer treated as hand-craftable.
+    - Respect allow_as_intermediate, allow_intermediates, hidden and fluid recipes.
+    - Deterministic recipe choice preferring the item's own or main-product recipe; the hovered recipe is used as-is.
+    - Correct average amounts, probabilities, extra_count_fraction and net yield.
+    - Crafts are rounded up per intermediate across the whole list.
+    - Fixed random sort order that could cause desyncs.
+    - Recipe cache is now prototype-only and cannot go stale or desync.
+    - Removed prototypes no longer crash the window.
+    - Hovered entities are detected via base_type; ghosts, tiles and cursor ghosts are supported.
+    - Window is throttled and keeps its scroll position.
+    - Player data is cleaned up when a player is removed.

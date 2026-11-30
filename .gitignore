@@ -1,0 +1,6 @@
+# FactorioTest CLI
+factorio-test-data-dir/
+node_modules/
+
+# Release builds
+*.zip
