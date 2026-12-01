@@ -19,9 +19,14 @@ are broken down further, except where the mod author has marked a recipe as "don
 Pyanodons marks `sand-brick` that way, so the list asks for stone bricks rather than sand and
 rich clay.
 
-**Items that need a machine** (for example Py's Basic circuit board or cDNA) can be pinned too.
-They appear with a button showing the machine that makes them, and the list asks you to collect
-them. Clicking the machine button **folds out the recipe's inputs**. Every input has its own
+The rule is: **if you can see it, `P` adds its inputs to the list.** That also goes for **items
+that need a machine** (for example Py's Basic circuit board or cDNA, or plastic in Factoriopedia):
+the list asks for the machine recipe's inputs, checked against your inventory just like a
+hand-crafted item. Fluids and gases you can't carry (petroleum gas, sulfuric acid, ...) are listed
+with their amount but not checked. The **⇄ button** on a pinned row switches it to "collect the
+item itself" (fetch the finished item from your base) and back.
+
+Every recipe has a button showing the machine (or hand) that makes it. Clicking it **folds out the recipe's inputs**. Every input has its own
 machine (or hand) button, so you can keep unfolding to plan things you want to make yourself
 before automating them. Unfolding is only for planning: it never changes the Collect totals. To
 actually collect an input, press `P` on its row in the tree.
@@ -56,13 +61,16 @@ the top of the window.
   * *Hand-craftable items*: the item button crafts as many as possible right now. The status
     ("Ready to craft" / "x/y crafts possible") comes straight from the game. The arrow on the
     left folds out the recipe's components.
-  * *Items that need a machine*: the button on the left shows the machine (hover it for the
-    recipe, alternative machines and whether it's unlocked). **Click** it to fold the inputs in
-    or out. **Right-click** it to switch to the next recipe when there are alternatives.
-  * *Items without any recipe* (ores and the like) are simply something to collect.
+  * *Items that need a machine*: their inputs are on the Collect list; the status shows the
+    machine. The arrow on the left folds out the recipe's components.
+  * *Items to collect themselves* (ores and the like, or any row switched with ⇄): the button on
+    the left shows the machine (hover it for the recipe, alternative machines and whether it's
+    unlocked). **Click** it to fold the inputs in or out. **Right-click** it to switch to the next
+    recipe when there are alternatives; ⇄ then pins that recipe's inputs.
+  * **⇄** switches a row between "collect its inputs" and "collect the item itself".
   * **− / +** change the amount (Shift: 5, Ctrl: 10). **×** removes the entry.
 * **Collect**: the combined materials, as "have / need (missing n)". Rows that have a recipe get
-  the same machine/hand button and can be unfolded too.
+  the same machine/hand button and can be unfolded too. Fluids are listed last, with the amount only.
 * Unfolding an item applies **everywhere** it appears in your window (and for the whole team if
   the list is shared).
 * **Crafted along the way** (optional checkbox): the intermediates that get hand-crafted, and how

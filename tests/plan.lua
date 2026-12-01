@@ -94,9 +94,10 @@ describe("collect entries and locked recipes", function()
     H.eq(p.raw["iron-plate"].need, 10)
   end)
 
-  test("a collect entry for a hand-craftable item is broken down", function()
+  test("a collect entry for a hand-craftable item is collected as-is, not broken down", function()
     local p = plan{{"iron-gear-wheel", 3, collect = true}}
-    H.eq(p.raw["iron-plate"].need, 6)
+    H.eq(p.raw["iron-gear-wheel"].need, 3)
+    H.eq(p.raw["iron-plate"], nil)
   end)
 
   test("an intermediate whose recipe is locked becomes raw", function()
@@ -109,15 +110,55 @@ describe("collect entries and locked recipes", function()
     H.eq(result.raw["iron-plate"].need, 12, "iron")
   end)
 
-  test("a locked pinned recipe reports 'locked' and adds nothing", function()
+  test("a locked pinned recipe reports 'locked' but still lists its inputs", function()
     local force = H.force()
     force.recipes["assembling-machine-1"].enabled = false
     local ok, result = pcall(plan, {{"assembling-machine-1", 1}})
     force.recipes["assembling-machine-1"].enabled = true
     assert(ok, result)
-    H.eq(result.statuses[1].candidate, nil)
+    H.eq(result.statuses[1].kind, "machine")
     H.eq(result.statuses[1].reason, "locked")
-    H.eq(#result.raws, 0)
+    H.eq(result.raw["iron-plate"].need, 22, "iron")
+  end)
+
+  test("a removed recipe adds nothing", function()
+    local p = plan{{"iron-gear-wheel", 1, recipe = "hsl-no-such-recipe"}}
+    H.eq(p.statuses[1].kind, "removed")
+    H.eq(#p.raws, 0)
+  end)
+end)
+
+-- Machine recipes (vanilla):
+--   plastic-bar (x2)   = 20 petroleum-gas + 1 coal                       (chemical plant)
+--   processing-unit    = 20 electronic-circuit + 2 advanced-circuit + 5 sulfuric-acid
+--   advanced-circuit   = 2 plastic-bar + 4 copper-cable + 2 electronic-circuit (hand-craftable)
+describe("machine entries", function()
+  local function ingredient(recipe, name)
+    for _, i in pairs(prototypes.recipe[recipe].ingredients) do
+      if i.name == name then return i.amount end
+    end
+  end
+
+  test("inputs go to Collect, fluids are listed separately", function()
+    local p = plan{{"plastic-bar", 4}}
+    p.fluid = H.by_name(p.fluids)
+    H.eq(p.statuses[1].kind, "machine")
+    H.eq(p.statuses[1].reason, "machine")
+    H.eq(p.raw["coal"].need, 2 * ingredient("plastic-bar", "coal"), "coal")
+    H.eq(p.fluid["petroleum-gas"].need, 2 * ingredient("plastic-bar", "petroleum-gas"), "gas")
+    H.eq(p.raw["petroleum-gas"], nil, "fluids are not raws")
+    H.eq(p.missing_count, 1, "only coal is missing")
+  end)
+
+  test("hand-craftable inputs are broken down; inventory is used first", function()
+    local circuits = ingredient("processing-unit", "electronic-circuit")
+    local p = plan({{"processing-unit", 1}}, {["electronic-circuit"] = circuits})
+    p.fluid = H.by_name(p.fluids)
+    H.eq(p.mid["electronic-circuit"].from_inventory, circuits, "circuits from inventory")
+    H.truthy(p.mid["advanced-circuit"], "advanced circuits are hand-crafted")
+    H.truthy(p.raw["plastic-bar"], "plastic is collected")
+    H.truthy(p.fluid["sulfuric-acid"], "sulfuric acid listed")
+    H.eq(p.raw["sulfuric-acid"], nil)
   end)
 end)
 

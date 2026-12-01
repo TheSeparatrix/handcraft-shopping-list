@@ -54,7 +54,7 @@ describe("window", function()
     H.truthy(#window.hsl_inner.hsl_scroll.hsl_body.children > 0, "window has content")
   end)
 
-  test("items that need a machine become collect entries", function()
+  test("items that need a machine are pinned with their machine recipe", function()
     local player = real_player()
     if not player then return end
     window_was_visible(player)
@@ -62,7 +62,19 @@ describe("window", function()
 
     api.pin_target(player, {item = "iron-plate"}, 1)
 
-    H.eq(api.get_entries(player)[1], {item = "iron-plate", count = 1})
+    H.eq(api.get_entries(player)[1], {item = "iron-plate", recipe = "iron-plate", count = 1})
+    H.eq(api.pdata(player.index).message.text[1], "hsl.added-machine")
+  end)
+
+  test("items without a recipe become collect entries", function()
+    local player = real_player()
+    if not player then return end
+    window_was_visible(player)
+    api.get_player_list(player).entries = {}
+
+    api.pin_target(player, {item = "iron-ore"}, 1)
+
+    H.eq(api.get_entries(player)[1], {item = "iron-ore", count = 1})
     H.eq(api.pdata(player.index).message.text[1], "hsl.added-collect")
   end)
 
@@ -75,6 +87,8 @@ describe("window", function()
     list.entries = {}
     api.add_to_entries(list.entries, "assembling-machine-1", "assembling-machine-1", 1)
     api.add_to_entries(list.entries, "iron-plate", nil, 5)
+    api.add_to_entries(list.entries, "plastic-bar", "plastic-bar", 2) -- machine entry with a fluid
+    api.pdata(player.index).open["plastic-bar"] = true
     list.unfolded["iron-plate"] = true
     list.unfolded["electronic-circuit"] = true
     api.pdata(player.index).open["assembling-machine-1"] = true

@@ -1,4 +1,13 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.8.0
+Date: 2026-12-01
+  Features:
+    - P on an item that needs a machine (e.g. plastic or a processing unit in Factoriopedia) now adds the machine recipe's inputs to the Collect list, checked against your inventory like a hand-crafted item. Fluids and gases are listed with their amount but not checked.
+    - New button on each pinned row switches between "collect its inputs" and "collect the item itself".
+  Changes:
+    - Items whose recipe is not unlocked yet are pinned with their recipe; their inputs are listed and the row says "Not unlocked".
+    - "Collect the item itself" entries are no longer broken down into their ingredients.
+---------------------------------------------------------------------------------------------------
 Version: 0.7.1
 Date: 2026-11-25
   Features:

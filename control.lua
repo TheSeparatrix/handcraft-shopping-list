@@ -11,10 +11,12 @@
 --   * intermediates you already carry are used first,
 --   * whole crafts per intermediate (rounded up per item, across the whole list).
 --
--- Items that cannot be hand-crafted are pinned as "collect" entries and show the machine that
--- makes them. Every item with a recipe gets a machine (or hand) button that folds out the
--- recipe's direct inputs, recursively. Unfolding is purely informational: the Collect totals
--- never change because of it.
+-- "If I see a thing, P adds its inputs": items that cannot be hand-crafted are pinned with their
+-- machine recipe, and that recipe's inputs are collected like a hand-craft's (fluids are only
+-- listed, never checked against the inventory). Items without a recipe, or rows switched with
+-- the mode button, are "collect" entries: the item itself is fetched. Every item with a recipe
+-- gets a machine (or hand) button that folds out the recipe's direct inputs, recursively.
+-- Unfolding is purely informational: the Collect totals never change because of it.
 
 local mod_gui_ok, mod_gui = pcall(require, "mod-gui")
 if not mod_gui_ok then mod_gui = nil end
@@ -508,8 +510,17 @@ local function item_sort_key(name)
   return {group and group.order or "", subgroup and subgroup.order or "", proto.order or "", name}
 end
 
-local function sort_by_item_order(rows)
-  for _, row in pairs(rows) do row.sort_key = item_sort_key(row.name) end
+local function fluid_sort_key(name)
+  local proto = prototypes.fluid[name]
+  if not proto then return {"~", "~", "~", name} end
+  local group = proto.group
+  local subgroup = proto.subgroup
+  return {group and group.order or "", subgroup and subgroup.order or "", proto.order or "", name}
+end
+
+local function sort_by_item_order(rows, key_fn)
+  key_fn = key_fn or item_sort_key
+  for _, row in pairs(rows) do row.sort_key = key_fn(row.name) end
   table.sort(rows, function(a, b)
     local ka, kb = a.sort_key, b.sort_key
     for i = 1, 4 do
@@ -524,13 +535,32 @@ local function entry_id(entry)
   return "@" .. entry.item
 end
 
+-- Decides how a recipe entry is handled right now:
+--   hand    - usable hand recipe: craft it, its inputs are collected
+--   machine - needs a machine (or is not unlocked yet): its inputs are still collected
+--   removed - the recipe (or item) no longer exists
+local function classify_entry(force, index, entry)
+  local candidate, reason = check_recipe(force, index, entry.recipe, entry.item)
+  if candidate then return {entry = entry, kind = "hand", candidate = candidate} end
+  if reason == "removed" then return {entry = entry, kind = "removed", reason = reason} end
+  local by_recipe = get_machine_index().by_recipe[entry.recipe]
+  candidate = by_recipe and by_recipe[entry.item]
+  if not candidate then
+    local hand = index.by_recipe[entry.recipe]
+    candidate = hand and hand[entry.item]
+  end
+  if not candidate then return {entry = entry, kind = "removed", reason = "removed"} end
+  if not recipe_usable(force, entry.recipe) then reason = "locked" else reason = "machine" end
+  return {entry = entry, kind = "machine", candidate = candidate, reason = reason}
+end
+
 local function compute_plan(player, entries)
   local force = player.force
   local index = get_index(player)
   local inventory_count = make_inventory_counter(player)
 
   local nodes, order, state = {}, {}, {}
-  local raw_need, demand = {}, {}
+  local raw_need, demand, fluid_need = {}, {}, {}
 
   -- Depth-first walk that fixes one recipe per intermediate item. Edges that would close a
   -- cycle, or that sit below a recipe with allow_intermediates = false, are treated as raw.
@@ -550,33 +580,41 @@ local function compute_plan(player, entries)
     order[#order + 1] = item_name
   end
 
+  -- Inputs of a pinned recipe entry. Fluids (machine recipes only) are listed, never counted
+  -- against the inventory; items go through the planner like any hand-craft input.
+  local function add_inputs(item_name, candidate, crafts)
+    local previous_state = state[item_name]
+    if previous_state == nil then state[item_name] = "active" end
+    for _, ingredient in ipairs(candidate.ingredients) do
+      local amount = ingredient.amount * crafts
+      if ingredient.type and ingredient.type ~= "item" then
+        fluid_need[ingredient.name] = (fluid_need[ingredient.name] or 0) + amount
+      else
+        local as_raw = (not candidate.allow_intermediates) or state[ingredient.name] == "active"
+        if as_raw then
+          raw_need[ingredient.name] = (raw_need[ingredient.name] or 0) + amount
+        else
+          if state[ingredient.name] == nil then visit(ingredient.name) end
+          demand[ingredient.name] = (demand[ingredient.name] or 0) + amount
+        end
+      end
+    end
+    if previous_state == nil then state[item_name] = nil end
+  end
+
   local statuses = {}
   for _, entry in ipairs(entries) do
     if entry.recipe then
-      local candidate, reason = check_recipe(force, index, entry.recipe, entry.item)
-      statuses[#statuses + 1] = {entry = entry, kind = "hand", candidate = candidate, reason = reason}
-      if candidate and entry.count > 0 then
-        local crafts = ceil_crafts(entry.count, candidate.yield)
-        local previous_state = state[entry.item]
-        if previous_state == nil then state[entry.item] = "active" end
-        for _, ingredient in ipairs(candidate.ingredients) do
-          local amount = ingredient.amount * crafts
-          local as_raw = (not candidate.allow_intermediates) or state[ingredient.name] == "active"
-          if as_raw then
-            raw_need[ingredient.name] = (raw_need[ingredient.name] or 0) + amount
-          else
-            if state[ingredient.name] == nil then visit(ingredient.name) end
-            demand[ingredient.name] = (demand[ingredient.name] or 0) + amount
-          end
-        end
-        if previous_state == nil then state[entry.item] = nil end
+      local status = classify_entry(force, index, entry)
+      statuses[#statuses + 1] = status
+      if status.candidate and status.kind ~= "removed" and entry.count > 0 then
+        add_inputs(entry.item, status.candidate, ceil_crafts(entry.count, status.candidate.yield))
       end
     else
       -- Collect entry: the item itself is needed (from the inventory or the base).
       statuses[#statuses + 1] = {entry = entry, kind = "collect"}
       if entry.count > 0 and prototypes.item[entry.item] then
-        if state[entry.item] == nil then visit(entry.item) end
-        demand[entry.item] = (demand[entry.item] or 0) + entry.count
+        raw_need[entry.item] = (raw_need[entry.item] or 0) + entry.count
       end
     end
   end
@@ -636,10 +674,16 @@ local function compute_plan(player, entries)
       raws[#raws + 1] = {name = name, need = need, have = have, missing = missing}
     end
   end
+  local fluids = {}
+  for name, need in pairs(fluid_need) do
+    if need > EPS then fluids[#fluids + 1] = {name = name, need = need} end
+  end
   sort_by_item_order(raws)
   sort_by_item_order(intermediates)
+  sort_by_item_order(fluids, fluid_sort_key)
 
-  return {statuses = statuses, raws = raws, intermediates = intermediates, missing_count = missing_count}
+  return {statuses = statuses, raws = raws, intermediates = intermediates, fluids = fluids,
+    missing_count = missing_count}
 end
 
 -- Direct inputs of a recipe candidate for `amount` of its item (whole crafts).
@@ -863,6 +907,22 @@ local function resolve_target(player, target)
   return candidate, reason, item_name, item_localised_name(item_name)
 end
 
+-- Recipe whose inputs are collected for an item that cannot be hand-crafted right now: the
+-- hovered recipe if it makes the item, else the recipe the unfold button would show (the
+-- right-click choice, else the best unlocked main-product recipe). Byproduct-only recipes are
+-- never picked; nil means "collect the item itself" (ores, wood, ...).
+local function machine_candidate_for(player, item_name, recipe_name)
+  local mi = get_machine_index()
+  if recipe_name then
+    local by_recipe = mi.by_recipe[recipe_name]
+    if by_recipe and by_recipe[item_name] then return by_recipe[item_name] end
+  end
+  local ctx = make_view_ctx(player, get_player_list(player))
+  local candidate = unfold_candidate(ctx, item_name)
+  if candidate and candidate.priority < BYPRODUCT_PRIORITY then return candidate end
+  return nil
+end
+
 --------------------------------------------------------------------------------------------
 -- List manipulation
 --------------------------------------------------------------------------------------------
@@ -914,9 +974,14 @@ local function pin_target(player, target, delta)
   local candidate, _, item_name, display = resolve_target(player, target)
   local list = get_player_list(player)
   local entries = list.entries
+  local machine_candidate
+  if not candidate and item_name and prototypes.item[item_name] then
+    machine_candidate = machine_candidate_for(player, item_name, target.recipe)
+  end
 
   if delta < 0 then
-    local id = candidate and candidate.name or (item_name and ("@" .. item_name)) or target.recipe
+    local id = (candidate and candidate.name) or (machine_candidate and machine_candidate.name)
+      or (item_name and ("@" .. item_name)) or target.recipe
     if not (id and find_entry(entries, id)) then
       id = nil
       for _, entry in ipairs(entries) do
@@ -942,9 +1007,16 @@ local function pin_target(player, target, delta)
   if candidate then
     entry = add_to_entries(entries, candidate.item, candidate.name, delta)
     notify(player, {"hsl.added", delta, display, entry.count})
+  elseif machine_candidate then
+    -- Not hand-craftable: pin its machine recipe, so its inputs are collected.
+    entry = add_to_entries(entries, item_name, machine_candidate.name, delta)
+    local machine = pick_machine(make_view_ctx(player, list), machine_candidate)
+    local where = (machine == "hand" or not machine) and {"hsl.status-machine"}
+      or {"hsl.made-in", entity_localised_name(machine.name)}
+    notify(player, {"hsl.added-machine", delta, display, entry.count, where})
   elseif item_name and prototypes.item[item_name] then
-    -- Not hand-craftable: pin it as something to collect. A hovered (machine) recipe becomes
-    -- the recipe shown when the item is unfolded.
+    -- No recipe to make it from (ores, ...): pin it as something to collect. A hovered
+    -- recipe becomes the recipe shown when the item is unfolded.
     entry = add_to_entries(entries, item_name, nil, delta)
     if target.recipe and get_machine_index().by_recipe[target.recipe]
         and get_machine_index().by_recipe[target.recipe][item_name] then
@@ -958,6 +1030,38 @@ local function pin_target(player, target, delta)
   end
   show_window(player, true) -- after_list_change refreshes it
   after_list_change(player)
+end
+
+-- Recipe a collect entry would switch to ("collect its inputs"), or nil.
+local function inputs_candidate(ctx, item_name)
+  local candidate = unfold_candidate(ctx, item_name)
+  if candidate and candidate.priority < BYPRODUCT_PRIORITY then return candidate end
+  return nil
+end
+
+-- Switches an entry between "collect its inputs" (recipe entry) and "collect the item itself"
+-- (collect entry), keeping the count. Returns true if it changed.
+local function toggle_entry_mode(player, id)
+  local list = get_player_list(player)
+  local entries = list.entries
+  local i, entry = find_entry(entries, id)
+  if not entry then return false end
+  local new_recipe = nil
+  if entry.recipe then
+    list.recipe_choice[entry.item] = entry.recipe
+  else
+    local candidate = inputs_candidate(make_view_ctx(player, list), entry.item)
+    if not candidate then return false end
+    new_recipe = candidate.name
+  end
+  local _, existing = find_entry(entries, new_recipe or ("@" .. entry.item))
+  if existing then
+    existing.count = existing.count + entry.count
+    table.remove(entries, i)
+  else
+    entry.recipe = new_recipe -- keeps its place in the list
+  end
+  return true
 end
 
 --------------------------------------------------------------------------------------------
@@ -1212,7 +1316,8 @@ local function render_targets(player, ctx, body, plan)
     local line = row_flow(body, 0)
     local tree_candidate, tree_open
 
-    if status.kind == "hand" then
+    local is_recipe = status.kind ~= "collect"
+    if is_recipe then
       -- Fold-out arrow showing the recipe's components.
       local open = d.open[id] == true
       local spec = {type = "sprite-button", style = "tool_button", tooltip = {"hsl.expand-tooltip"},
@@ -1221,7 +1326,7 @@ local function render_targets(player, ctx, body, plan)
       if sprite then spec.sprite = sprite else spec.type = "button"; spec.caption = open and "v" or ">" end
       set_size(add(line, spec), 28)
       local by_recipe = mi.by_recipe[entry.recipe]
-      tree_candidate = by_recipe and by_recipe[entry.item]
+      tree_candidate = (by_recipe and by_recipe[entry.item]) or status.candidate
       tree_open = open
     else
       tree_candidate = unfold_candidate(ctx, entry.item)
@@ -1234,12 +1339,20 @@ local function render_targets(player, ctx, body, plan)
     end
 
     local recipe_name = entry.recipe and recipe_localised_name(entry.recipe) or nil
+    local item_tooltip
+    if status.kind == "hand" then
+      item_tooltip = {"hsl.craft-tooltip", recipe_name}
+    elseif is_recipe then
+      item_tooltip = {"hsl.machine-entry-tooltip", recipe_name}
+    else
+      item_tooltip = {"hsl.collect-entry-tooltip"}
+    end
     add(line, {
       type = "sprite-button",
       sprite = "item/" .. entry.item,
       number = entry.count,
       style = "slot_button",
-      tooltip = status.kind == "hand" and {"hsl.craft-tooltip", recipe_name} or {"hsl.collect-entry-tooltip"},
+      tooltip = item_tooltip,
       tags = status.kind == "hand" and {hsl_action = "craft", id = id, hsl_item = entry.item} or {hsl_item = entry.item},
     })
 
@@ -1248,19 +1361,28 @@ local function render_targets(player, ctx, body, plan)
     label.style.maximal_width = 160
 
     local status_label
-    if status.kind == "hand" then
-      if not status.candidate then
-        status_label = colored_label(line, {STATUS_CAPTIONS[status.reason] or "hsl.status-machine"}, COLOR_MISSING)
+    if status.kind == "removed" then
+      status_label = colored_label(line, {STATUS_CAPTIONS[status.reason] or "hsl.status-removed"}, COLOR_MISSING)
+    elseif status.kind == "machine" then
+      if status.reason == "locked" then
+        status_label = colored_label(line, {"hsl.status-locked"}, COLOR_WARN)
       else
-        local craftable = craftable_count(player, entry.recipe)
-        if craftable == nil then
-          status_label = line.add{type = "label", caption = ""}
-        elseif craftable * status.candidate.yield >= entry.count - EPS then
-          status_label = colored_label(line, {"hsl.ready"}, COLOR_DONE)
+        local machine = pick_machine(ctx, status.candidate)
+        if machine and machine ~= "hand" then
+          status_label = colored_label(line, {"hsl.made-in", entity_localised_name(machine.name)}, COLOR_WARN)
         else
-          local crafts_needed = ceil_crafts(entry.count, status.candidate.yield)
-          status_label = colored_label(line, {"hsl.craftable", craftable, crafts_needed}, craftable > 0 and COLOR_WARN or nil)
+          status_label = colored_label(line, {"hsl.status-machine"}, COLOR_WARN)
         end
+      end
+    elseif status.kind == "hand" then
+      local craftable = craftable_count(player, entry.recipe)
+      if craftable == nil then
+        status_label = line.add{type = "label", caption = ""}
+      elseif craftable * status.candidate.yield >= entry.count - EPS then
+        status_label = colored_label(line, {"hsl.ready"}, COLOR_DONE)
+      else
+        local crafts_needed = ceil_crafts(entry.count, status.candidate.yield)
+        status_label = colored_label(line, {"hsl.craftable", craftable, crafts_needed}, craftable > 0 and COLOR_WARN or nil)
       end
     else
       if tree_candidate then
@@ -1280,6 +1402,20 @@ local function render_targets(player, ctx, body, plan)
     status_label.style.maximal_width = 200
     status_label.tooltip = status_label.caption -- full text if it gets cut off
 
+    -- Switch between "collect its inputs" and "collect the item itself".
+    if is_recipe or inputs_candidate(ctx, entry.item) then
+      local spec = {type = "sprite-button", style = "tool_button",
+        tooltip = is_recipe and {"hsl.mode-to-collect"} or {"hsl.mode-to-inputs"},
+        tags = {hsl_action = "mode", id = id}}
+      local sprite = valid_sprite("utility/refresh", "utility/reset")
+      if sprite then spec.sprite = sprite else spec.type = "button"; spec.caption = "⇄" end
+      local mode_button = add(line, spec)
+      set_size(mode_button, 28)
+      mode_button.style.padding = 2
+    else
+      spacer(line, 28)
+    end
+
     small_button(line, "-", count_tip, {hsl_action = "dec", id = id})
     small_button(line, "+", count_tip, {hsl_action = "inc", id = id})
     local remove = add(line, {type = "sprite-button", sprite = "utility/close",
@@ -1296,7 +1432,7 @@ end
 
 local function render_raws(ctx, body, plan)
   section_heading(body, {"hsl.collect"})
-  if #plan.raws == 0 then
+  if #plan.raws == 0 and #plan.fluids == 0 then
     body.add{type = "label", caption = {"hsl.nothing-to-collect"}}
     return
   end
@@ -1315,6 +1451,14 @@ local function render_raws(ctx, body, plan)
       local children = tree_children(candidate, row.need)
       render_tree(ctx, body, children, 1, {[row.name] = true})
     end
+  end
+  -- Fluids and gases cannot be carried: listed with their amount, never checked.
+  for _, row in ipairs(plan.fluids) do
+    local line = row_flow(body, 0)
+    spacer(line, 24)
+    name_label(line, "fluid", row.name, NAME_WIDTH)
+    colored_label(line, {"hsl.fluid-amount", format_amount(row.need)}, COLOR_DIM, {"hsl.fluid-tooltip"},
+      {hsl_fluid = row.name})
   end
   if plan.missing_count == 0 then
     colored_label(body, {"hsl.all-collected"}, COLOR_DONE).style.top_margin = 6
@@ -1518,9 +1662,14 @@ local function prune_lists()
     for _, entry in ipairs(list.entries) do
       if type(entry.item) == "string" and prototypes.item[entry.item] and (tonumber(entry.count) or 0) > 0 then
         if entry.recipe and not prototypes.recipe[entry.recipe] then
-          -- Recipe vanished (mod update): find a replacement hand recipe, else collect it.
+          -- Recipe vanished (mod update): find a replacement hand recipe, else a machine
+          -- recipe (main product), else collect it.
           local candidates = index.by_item[entry.item]
           local best = candidates and candidates[1]
+          if not (best and best.priority < BYPRODUCT_PRIORITY) then
+            local machine = get_machine_index().by_item[entry.item]
+            best = machine and machine[1]
+          end
           entry.recipe = best and best.priority < BYPRODUCT_PRIORITY and best.name or nil
         end
         local _, existing = find_entry(kept, entry_id(entry))
@@ -1695,6 +1844,8 @@ script.on_event(defines.events.on_gui_click, function(event)
     local d = pdata(player.index)
     d.open[tags.id] = (not d.open[tags.id]) or nil
     refresh(player)
+  elseif action == "mode" then
+    if toggle_entry_mode(player, tags.id) then after_list_change(player) end
   elseif action == "unfold" then
     handle_unfold_click(player, tags.item, event.button == defines.mouse_button_type.right)
   elseif action == "craft" then
@@ -1884,12 +2035,15 @@ if script.active_mods["factorio-test"] then
     target_from_entity = target_from_entity,
     target_from_world_position = target_from_world_position,
     resolve_target = resolve_target,
+    machine_candidate_for = machine_candidate_for,
     -- list manipulation / storage
     entry_id = entry_id,
     find_entry = find_entry,
     add_to_entries = add_to_entries,
     change_entry_count = change_entry_count,
     pin_target = pin_target,
+    toggle_entry_mode = toggle_entry_mode,
+    classify_entry = classify_entry,
     pdata = pdata,
     list_key = list_key,
     get_list = get_list,
