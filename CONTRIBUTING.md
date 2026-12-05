@@ -36,6 +36,7 @@ Useful API pages:
 | `data.lua` | data | Four `custom-input` hotkeys. The pin inputs set `include_selected_prototype = true`. |
 | `control.lua` | runtime | All logic: indexes, calculation, hover resolution, GUI, events. |
 | `locale/en`, `locale/de` | – | All UI text. `[hsl]` holds the GUI strings, plus `[controls]` and `[mod-setting-*]`. |
+| `thumbnail.png` | – | 144×144 PNG shown on the Mod Portal and in the in-game mod browser. |
 | `changelog.txt` | – | Factorio changelog format (a line of exactly 99 dashes before each version). |
 | `tests/`, `factorio-test.json`, `package.json` | – | Test suite and dev tooling (see Tests). Not part of the release zip. |
 
