@@ -1,4 +1,11 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.8.1
+Date: 2026-12-05
+  Changes:
+    - Internal cleanup: recipe choice and list storage live in their own files now. Nothing changes in play.
+  Locale:
+    - Restored the German texts for machine inputs, the mode button and fluids, which a translation sync had removed.
+---------------------------------------------------------------------------------------------------
 Version: 0.8.0
 Date: 2026-12-01
   Features:
