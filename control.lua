@@ -39,28 +39,19 @@ local COLOR_DIM = {r = 0.7, g = 0.7, b = 0.7}
 -- Forward declarations (GUI functions used by earlier sections).
 local refresh, show_window
 
---------------------------------------------------------------------------------------------
--- Storage
---------------------------------------------------------------------------------------------
--- storage.lists[key] = {
---   entries = {{item = string, recipe = string|nil, count = int}, ...},
---       recipe set   -> hand-craft entry (crafted with that recipe)
---       recipe nil   -> collect entry (cannot be hand-crafted; fetch it from the base)
---   unfolded = {[item] = true},          -- items whose recipe inputs are folded out (view only)
---   recipe_choice = {[item] = recipe},   -- recipe picked with right-click for unfolding
--- }
---   key is "player-<index>" (personal list, default) or "force-<index>" (shared list, when the
---   map setting hsl-share-list is on).
--- storage.players[idx] = {visible, dirty, location, show_intermediates, open = {[entry_id] = true},
---                         message = {text, tick, error}, tracked = {[recipe] = {...}}}
+local catalog = require("scripts.catalog") -- which recipe makes what, and where
+local lists = require("scripts.lists")     -- the shopping lists (storage.lists)
 
-local function init_storage()
-  storage.lists = storage.lists or {}
-  storage.players = storage.players or {}
-end
+--------------------------------------------------------------------------------------------
+-- Player state
+--------------------------------------------------------------------------------------------
+-- storage.players[idx] = {visible, dirty, location, show_intermediates, open = {[entry_id] = true},
+--                         message = {text, tick, error}, tracked = {[recipe] = {...}},
+--                         list_version}
+-- The shopping lists themselves live in storage.lists (scripts/lists.lua).
 
 local function pdata(player_index)
-  init_storage()
+  storage.players = storage.players or {}
   local d = storage.players[player_index]
   if not d then
     d = {visible = false, dirty = true, show_intermediates = false}
@@ -71,395 +62,21 @@ local function pdata(player_index)
   return d
 end
 
-local function shared_lists()
-  local setting = settings.global["hsl-share-list"]
-  return setting ~= nil and setting.value == true
-end
-
-local function list_key(player)
-  if shared_lists() then return "force-" .. player.force.index end
-  return "player-" .. player.index
-end
-
-local function get_list(key)
-  init_storage()
-  local list = storage.lists[key]
-  if not list then
-    list = {entries = {}}
-    storage.lists[key] = list
-  end
-  list.entries = list.entries or {}
-  list.unfolded = list.unfolded or {}
-  list.recipe_choice = list.recipe_choice or {}
-  return list
-end
-
-local function get_player_list(player)
-  return get_list(list_key(player))
-end
-
-local function get_entries(player)
-  return get_player_list(player).entries
-end
-
 local function user_setting(player, name, default)
   local ok, value = pcall(function() return settings.get_player_settings(player)[name].value end)
   if ok and value ~= nil then return value end
   return default
 end
 
+-- Changes to a list re-render it by themselves (see list.version); mark_dirty is for
+-- everything else the window shows (inventory, research, ...).
 local function mark_dirty(player)
   pdata(player.index).dirty = true
-end
-
-local function mark_key_dirty(key)
-  for _, player in pairs(game.players) do
-    if list_key(player) == key then mark_dirty(player) end
-  end
 end
 
 local function mark_force_dirty(force)
   if not (force and force.valid) then return end
   for _, player in pairs(force.players) do mark_dirty(player) end
-end
-
---------------------------------------------------------------------------------------------
--- Prototype helpers
---------------------------------------------------------------------------------------------
-
-local function recipe_categories(recipe)
-  local ok, cats = pcall(function() return recipe.categories end)
-  if ok and type(cats) == "table" then return cats end
-  local ok2, cat = pcall(function() return recipe.category end) -- Factorio 2.0 fallback
-  if ok2 and type(cat) == "string" then return {cat} end
-  return EMPTY
-end
-
-local function first_placeable_item(items_to_place)
-  if not items_to_place then return nil end
-  for _, item in pairs(items_to_place) do
-    local name = item.name
-    if type(name) ~= "string" and name then name = name.name end
-    if type(name) == "string" and prototypes.item[name] then return name end
-  end
-  return nil
-end
-
-local function product_amount(product)
-  local amount = product.amount
-  if not amount then
-    local min = product.amount_min or 0
-    local max = product.amount_max or min
-    amount = (min + max) / 2
-  end
-  local probability = product.independent_probability or product.probability or 1
-  return amount * probability + (product.extra_count_fraction or 0)
-end
-
--- Candidates with this priority only make the item as a byproduct (e.g. Py's recycling or
--- "-with-dirt" recipes). They are never picked automatically.
-local BYPRODUCT_PRIORITY = 3
-
--- One candidate per (recipe, item product). Shared by the hand index and the machine index.
--- with_types = true keeps fluid ingredients (machine recipes); false expects items only.
-local function make_candidates(recipe_name, recipe, with_types)
-  local products = recipe.products or EMPTY
-  local gross, distinct = {}, 0
-  for _, product in pairs(products) do
-    if product.type == "item" then
-      if not gross[product.name] then distinct = distinct + 1 end
-      gross[product.name] = (gross[product.name] or 0) + product_amount(product)
-    end
-  end
-  local main = recipe.main_product
-  local main_name = main and main.name or nil
-  local result = {}
-  for item_name, produced in pairs(gross) do
-    local yield = produced
-    local ingredients = {}
-    for _, ingredient in pairs(recipe.ingredients or EMPTY) do
-      if ingredient.type == "item" and ingredient.name == item_name then
-        yield = yield - ingredient.amount -- consumed and returned: count only the net gain
-      else
-        ingredients[#ingredients + 1] = {
-          name = ingredient.name, amount = ingredient.amount,
-          type = with_types and ingredient.type or nil,
-        }
-      end
-    end
-    if yield > EPS then
-      local priority = 3
-      if recipe_name == item_name then
-        priority = 0
-      elseif main_name == item_name then
-        priority = 1
-      elseif distinct == 1 then
-        priority = 2
-      end
-      result[#result + 1] = {
-        name = recipe_name,
-        item = item_name,
-        yield = yield,
-        ingredients = ingredients,
-        allow_as_intermediate = recipe.allow_as_intermediate ~= false,
-        allow_intermediates = recipe.allow_intermediates ~= false,
-        allow_decomposition = recipe.allow_decomposition ~= false,
-        priority = priority,
-        order = recipe.order or "",
-        categories = recipe_categories(recipe),
-      }
-    end
-  end
-  return result
-end
-
-local function sort_candidates(by_item)
-  for _, candidates in pairs(by_item) do
-    table.sort(candidates, function(a, b)
-      if a.priority ~= b.priority then return a.priority < b.priority end
-      if a.order ~= b.order then return a.order < b.order end
-      return a.name < b.name
-    end)
-  end
-end
-
---------------------------------------------------------------------------------------------
--- Static hand-craft index
---------------------------------------------------------------------------------------------
--- Both indexes depend ONLY on prototypes (and the character prototype's crafting
--- categories). Prototypes cannot change while the game runs, so these caches are identical
--- on every peer and after save/load (no desync, no stale data). Force-specific state
--- (recipe enabled/hidden) is always checked live.
-
-local index_cache = {}
-
-local function character_prototype(player)
-  local character = player.character
-  if character and character.valid then return character.prototype end
-  return prototypes.entity["character"]
-end
-
-local function is_handcraftable_prototype(recipe, categories)
-  if recipe.hidden_from_player_crafting then return false end
-  local category_ok = false
-  for _, category in pairs(recipe_categories(recipe)) do
-    if categories[category] then
-      category_ok = true
-      break
-    end
-  end
-  if not category_ok then return false end
-  -- Recipes with fluids (or non-item results) can never be hand-crafted.
-  for _, ingredient in pairs(recipe.ingredients or EMPTY) do
-    if ingredient.type ~= "item" then return false end
-  end
-  local has_item_product = false
-  for _, product in pairs(recipe.products or EMPTY) do
-    if product.type ~= "item" then return false end
-    has_item_product = true
-  end
-  return has_item_product
-end
-
-local function build_index(categories)
-  local index = {by_item = {}, by_recipe = {}, produced = {}}
-  for recipe_name, recipe in pairs(prototypes.recipe) do
-    for _, product in pairs(recipe.products or EMPTY) do
-      if product.type == "item" then index.produced[product.name] = true end
-    end
-    if is_handcraftable_prototype(recipe, categories) then
-      for _, candidate in ipairs(make_candidates(recipe_name, recipe, false)) do
-        index.by_item[candidate.item] = index.by_item[candidate.item] or {}
-        table.insert(index.by_item[candidate.item], candidate)
-        index.by_recipe[recipe_name] = index.by_recipe[recipe_name] or {}
-        index.by_recipe[recipe_name][candidate.item] = candidate
-      end
-    end
-  end
-  sort_candidates(index.by_item)
-  return index
-end
-
-local function get_index_for_prototype(proto)
-  local key = proto and proto.name or "<none>"
-  local index = index_cache[key]
-  if not index then
-    index = build_index(proto and proto.crafting_categories or EMPTY)
-    index_cache[key] = index
-  end
-  return index
-end
-
-local function get_index(player)
-  return get_index_for_prototype(character_prototype(player))
-end
-
-local function recipe_usable(force, recipe_name)
-  local force_recipe = force.recipes[recipe_name]
-  return force_recipe ~= nil and force_recipe.enabled and not force_recipe.hidden
-end
-
--- Best usable hand-craft recipe for an item. Returns candidate or nil, reason.
--- For intermediates, recipes with allow_decomposition = false are skipped: the item is then a
--- leaf of the list, the same place where the game's "Total raw" tooltip stops (Pyanodons uses
--- this e.g. on sand-brick, so stone bricks are listed instead of sand + rich clay).
-local function find_recipe_for_item(force, index, item_name, for_intermediate)
-  local candidates = index.by_item[item_name]
-  if not candidates then
-    if index.produced[item_name] then return nil, "machine" end
-    return nil, "no-recipe"
-  end
-  local only_byproduct = true
-  for _, candidate in ipairs(candidates) do
-    if candidate.priority < BYPRODUCT_PRIORITY then
-      only_byproduct = false
-      if (not for_intermediate or (candidate.allow_as_intermediate and candidate.allow_decomposition))
-          and recipe_usable(force, candidate.name) then
-        return candidate
-      end
-    end
-  end
-  if only_byproduct then return nil, "byproduct" end
-  return nil, "locked"
-end
-
--- Check that a specific recipe can produce a specific item by hand right now.
-local function check_recipe(force, index, recipe_name, item_name)
-  if not prototypes.recipe[recipe_name] or not prototypes.item[item_name] then return nil, "removed" end
-  local by_recipe = index.by_recipe[recipe_name]
-  local candidate = by_recipe and by_recipe[item_name]
-  if not candidate then return nil, "machine" end
-  if not recipe_usable(force, recipe_name) then return nil, "locked" end
-  return candidate
-end
-
---------------------------------------------------------------------------------------------
--- Static machine index (all recipes + crafting machines) for unfolding
---------------------------------------------------------------------------------------------
-
-local machine_index = nil
-
-local function get_machine_index()
-  if machine_index then return machine_index end
-  local index = {by_item = {}, by_recipe = {}, machines_by_category = {}}
-
-  -- Buildable crafting machines (the character has crafting categories but no energy usage).
-  for name, proto in pairs(prototypes.get_entity_filtered{{filter = "hidden", invert = true}}) do
-    if proto.crafting_categories and proto.energy_usage ~= nil then
-      local item = first_placeable_item(proto.items_to_place_this)
-      if item then
-        local fixed = proto.fixed_recipe
-        local fixed_name = fixed and (type(fixed) == "string" and fixed or fixed.name) or nil
-        local machine = {name = name, item = item, order = proto.order or "", fixed = fixed_name}
-        for category in pairs(proto.crafting_categories) do
-          index.machines_by_category[category] = index.machines_by_category[category] or {}
-          table.insert(index.machines_by_category[category], machine)
-        end
-      end
-    end
-  end
-  for _, machines in pairs(index.machines_by_category) do
-    table.sort(machines, function(a, b)
-      if a.order ~= b.order then return a.order < b.order end
-      return a.name < b.name
-    end)
-  end
-
-  for recipe_name, recipe in pairs(prototypes.recipe) do
-    if not recipe.hidden then
-      for _, candidate in ipairs(make_candidates(recipe_name, recipe, true)) do
-        index.by_item[candidate.item] = index.by_item[candidate.item] or {}
-        table.insert(index.by_item[candidate.item], candidate)
-        index.by_recipe[recipe_name] = index.by_recipe[recipe_name] or {}
-        index.by_recipe[recipe_name][candidate.item] = candidate
-      end
-    end
-  end
-  sort_candidates(index.by_item)
-
-  machine_index = index
-  return index
-end
-
-local function unfold_options(item_name)
-  return get_machine_index().by_item[item_name] or EMPTY
-end
-
--- View context: everything the GUI needs to decide how an item is unfolded.
-local function make_view_ctx(player, list)
-  return {
-    force = player.force,
-    index = get_index(player),
-    unfolded = list.unfolded,
-    choice = list.recipe_choice,
-    buildable_cache = {},
-  }
-end
-
--- Recipe used to unfold an item: the right-click choice, else the hand recipe the planner uses,
--- else the best unlocked main-product recipe, else any main-product recipe.
-local function unfold_candidate(ctx, item_name)
-  local options = unfold_options(item_name)
-  if #options == 0 then return nil end
-  local choice = ctx.choice[item_name]
-  if choice then
-    for _, candidate in ipairs(options) do
-      if candidate.name == choice then return candidate end
-    end
-  end
-  local hand = find_recipe_for_item(ctx.force, ctx.index, item_name, false)
-  if hand then
-    for _, candidate in ipairs(options) do
-      if candidate.name == hand.name then return candidate end
-    end
-  end
-  local fallback
-  for _, candidate in ipairs(options) do
-    if candidate.priority < BYPRODUCT_PRIORITY then
-      if recipe_usable(ctx.force, candidate.name) then return candidate end
-      fallback = fallback or candidate
-    end
-  end
-  return fallback or options[1]
-end
-
-local function machine_buildable(ctx, machine)
-  local cached = ctx.buildable_cache[machine.name]
-  if cached ~= nil then return cached end
-  local result = false
-  for _, candidate in ipairs(unfold_options(machine.item)) do
-    if recipe_usable(ctx.force, candidate.name) then
-      result = true
-      break
-    end
-  end
-  ctx.buildable_cache[machine.name] = result
-  return result
-end
-
--- Returns "hand" for hand-craftable recipes, else the preferred machine (one you can already
--- build, then by order) and the number of other machines that could make it.
-local function pick_machine(ctx, candidate)
-  if ctx.index.by_recipe[candidate.name] then return "hand", 0 end
-  local seen, list = {}, {}
-  local machines_by_category = get_machine_index().machines_by_category
-  for _, category in pairs(candidate.categories or EMPTY) do
-    for _, machine in ipairs(machines_by_category[category] or EMPTY) do
-      if not seen[machine.name] and (not machine.fixed or machine.fixed == candidate.name) then
-        seen[machine.name] = true
-        list[#list + 1] = machine
-      end
-    end
-  end
-  if #list == 0 then return nil, 0 end
-  local best
-  for _, machine in ipairs(list) do
-    if machine_buildable(ctx, machine) then
-      best = machine
-      break
-    end
-  end
-  return best or list[1], #list - 1
 end
 
 --------------------------------------------------------------------------------------------
@@ -530,33 +147,20 @@ local function sort_by_item_order(rows, key_fn)
   end)
 end
 
-local function entry_id(entry)
-  if entry.recipe then return entry.recipe end
-  return "@" .. entry.item
-end
-
 -- Decides how a recipe entry is handled right now:
 --   hand    - usable hand recipe: craft it, its inputs are collected
 --   machine - needs a machine (or is not unlocked yet): its inputs are still collected
 --   removed - the recipe (or item) no longer exists
-local function classify_entry(force, index, entry)
-  local candidate, reason = check_recipe(force, index, entry.recipe, entry.item)
+local function classify_entry(player, entry)
+  local candidate, reason = catalog.check_hand_recipe(player, entry.recipe, entry.item)
   if candidate then return {entry = entry, kind = "hand", candidate = candidate} end
-  if reason == "removed" then return {entry = entry, kind = "removed", reason = reason} end
-  local by_recipe = get_machine_index().by_recipe[entry.recipe]
-  candidate = by_recipe and by_recipe[entry.item]
-  if not candidate then
-    local hand = index.by_recipe[entry.recipe]
-    candidate = hand and hand[entry.item]
-  end
+  candidate = reason ~= "removed" and catalog.candidate(entry.recipe, entry.item)
   if not candidate then return {entry = entry, kind = "removed", reason = "removed"} end
-  if not recipe_usable(force, entry.recipe) then reason = "locked" else reason = "machine" end
+  reason = catalog.usable(player.force, entry.recipe) and "machine" or "locked"
   return {entry = entry, kind = "machine", candidate = candidate, reason = reason}
 end
 
 local function compute_plan(player, entries)
-  local force = player.force
-  local index = get_index(player)
   local inventory_count = make_inventory_counter(player)
 
   local nodes, order, state = {}, {}, {}
@@ -566,7 +170,7 @@ local function compute_plan(player, entries)
   -- cycle, or that sit below a recipe with allow_intermediates = false, are treated as raw.
   local function visit(item_name)
     state[item_name] = "active"
-    local candidate = find_recipe_for_item(force, index, item_name, true)
+    local candidate = catalog.hand_recipe(player, item_name, true)
     local edges = {}
     if candidate then
       for _, ingredient in ipairs(candidate.ingredients) do
@@ -605,7 +209,7 @@ local function compute_plan(player, entries)
   local statuses = {}
   for _, entry in ipairs(entries) do
     if entry.recipe then
-      local status = classify_entry(force, index, entry)
+      local status = classify_entry(player, entry)
       statuses[#statuses + 1] = status
       if status.candidate and status.kind ~= "removed" and entry.count > 0 then
         add_inputs(entry.item, status.candidate, ceil_crafts(entry.count, status.candidate.yield))
@@ -773,11 +377,11 @@ local function target_from_prototype_data(selected)
     if prototypes.recipe[name] then return {recipe = name} end
   elseif base_type == "entity" then
     local entity = prototypes.entity[name]
-    local item = entity and first_placeable_item(entity.items_to_place_this)
+    local item = entity and catalog.first_placeable_item(entity.items_to_place_this)
     if item then return {item = item} end
   elseif base_type == "tile" then
     local tile = prototypes.tile[name]
-    local item = tile and first_placeable_item(tile.items_to_place_this)
+    local item = tile and catalog.first_placeable_item(tile.items_to_place_this)
     if item then return {item = item} end
   end
   return nil
@@ -789,7 +393,7 @@ local function target_from_sprite_path(sprite)
   if kind == "item" and prototypes.item[name] then return {item = name} end
   if kind == "recipe" and prototypes.recipe[name] then return {recipe = name} end
   if kind == "entity" and prototypes.entity[name] then
-    local item = first_placeable_item(prototypes.entity[name].items_to_place_this)
+    local item = catalog.first_placeable_item(prototypes.entity[name].items_to_place_this)
     if item then return {item = item} end
   end
   return nil
@@ -816,7 +420,7 @@ local function target_from_element(element)
       elseif (elem_type == "recipe" or elem_type == "recipe-with-quality") and prototypes.recipe[value] then
         return {recipe = value}
       elseif (elem_type == "entity" or elem_type == "entity-with-quality") and prototypes.entity[value] then
-        local item = first_placeable_item(prototypes.entity[value].items_to_place_this)
+        local item = catalog.first_placeable_item(prototypes.entity[value].items_to_place_this)
         if item then return {item = item} end
       end
     end
@@ -828,7 +432,7 @@ local function target_from_entity(entity)
   if not (entity and entity.valid) then return nil end
   local proto = entity.prototype
   if entity.type == "entity-ghost" or entity.type == "tile-ghost" then proto = entity.ghost_prototype end
-  local item = proto and first_placeable_item(proto.items_to_place_this)
+  local item = proto and catalog.first_placeable_item(proto.items_to_place_this)
   if item then return {item = item} end
   return nil
 end
@@ -877,92 +481,21 @@ local function target_under_cursor(player, event)
     or target_from_cursor(player)
 end
 
--- Turns a target into a hand-craft candidate.
--- Returns candidate (or nil), reason, item name (or nil), display name.
-local function resolve_target(player, target)
-  local force = player.force
-  local index = get_index(player)
-
+-- The item a target stands for, and its display name. The item is nil for unknown recipes and
+-- for recipes without item products.
+local function target_item(target)
   if target.recipe then
     local recipe = prototypes.recipe[target.recipe]
-    if not recipe then return nil, "no-recipe", nil, target.recipe end
-    local by_recipe = index.by_recipe[target.recipe]
-    local main = recipe.main_product
-    local item_name = main and main.type == "item" and main.name or nil
-    local pool = by_recipe or (get_machine_index().by_recipe[target.recipe])
-    if pool and not (item_name and pool[item_name]) then
-      local names = {}
-      for name in pairs(pool) do names[#names + 1] = name end
-      table.sort(names)
-      item_name = names[1] or item_name
-    end
-    local display = item_name and item_localised_name(item_name) or recipe.localised_name
-    if not by_recipe then return nil, "machine", item_name, display end
-    local candidate, reason = check_recipe(force, index, target.recipe, item_name)
-    return candidate, reason, item_name, display
+    if not recipe then return nil, target.recipe end
+    local item_name = catalog.recipe_item(target.recipe)
+    return item_name, item_name and item_localised_name(item_name) or recipe.localised_name
   end
-
-  local item_name = target.item
-  local candidate, reason = find_recipe_for_item(force, index, item_name, false)
-  return candidate, reason, item_name, item_localised_name(item_name)
-end
-
--- Recipe whose inputs are collected for an item that cannot be hand-crafted right now: the
--- hovered recipe if it makes the item, else the recipe the unfold button would show (the
--- right-click choice, else the best unlocked main-product recipe). Byproduct-only recipes are
--- never picked; nil means "collect the item itself" (ores, wood, ...).
-local function machine_candidate_for(player, item_name, recipe_name)
-  local mi = get_machine_index()
-  if recipe_name then
-    local by_recipe = mi.by_recipe[recipe_name]
-    if by_recipe and by_recipe[item_name] then return by_recipe[item_name] end
-  end
-  local ctx = make_view_ctx(player, get_player_list(player))
-  local candidate = unfold_candidate(ctx, item_name)
-  if candidate and candidate.priority < BYPRODUCT_PRIORITY then return candidate end
-  return nil
+  return target.item, item_localised_name(target.item)
 end
 
 --------------------------------------------------------------------------------------------
--- List manipulation
+-- Pinning and the mode toggle
 --------------------------------------------------------------------------------------------
-
-local function find_entry(entries, id)
-  for i, entry in ipairs(entries) do
-    if entry_id(entry) == id then return i, entry end
-  end
-  return nil
-end
-
--- recipe = nil adds a collect entry.
-local function add_to_entries(entries, item_name, recipe_name, count)
-  local id = recipe_name or ("@" .. item_name)
-  local _, entry = find_entry(entries, id)
-  if entry then
-    entry.count = entry.count + count
-  else
-    entry = {item = item_name, recipe = recipe_name, count = count}
-    entries[#entries + 1] = entry
-  end
-  return entry
-end
-
--- Changes the count of an entry; removes it when it reaches zero. Returns new count.
-local function change_entry_count(entries, id, delta)
-  local i, entry = find_entry(entries, id)
-  if not entry then return nil end
-  entry.count = entry.count + delta
-  if entry.count <= 0 then
-    table.remove(entries, i)
-    return 0
-  end
-  return entry.count
-end
-
-local function after_list_change(player)
-  mark_key_dirty(list_key(player))
-  refresh(player)
-end
 
 local function pin_target(player, target, delta)
   if not target then
@@ -971,97 +504,63 @@ local function pin_target(player, target, delta)
     return
   end
 
-  local candidate, _, item_name, display = resolve_target(player, target)
-  local list = get_player_list(player)
-  local entries = list.entries
-  local machine_candidate
-  if not candidate and item_name and prototypes.item[item_name] then
-    machine_candidate = machine_candidate_for(player, item_name, target.recipe)
+  local item_name, display = target_item(target)
+  local list = lists.of(player)
+  local candidate, by_hand
+  if item_name and prototypes.item[item_name] then
+    candidate, by_hand = catalog.pin_recipe(player, item_name, target.recipe, list.recipe_choice[item_name])
   end
 
   if delta < 0 then
-    local id = (candidate and candidate.name) or (machine_candidate and machine_candidate.name)
-      or (item_name and ("@" .. item_name)) or target.recipe
-    if not (id and find_entry(entries, id)) then
-      id = nil
-      for _, entry in ipairs(entries) do
-        if item_name and entry.item == item_name then id = entry_id(entry) break end
-      end
-    end
-    local new_count = id and change_entry_count(entries, id, delta)
+    -- The entry a pin would add to, else any entry for the item.
+    local entry = item_name and lists.find_item(list, item_name, candidate and candidate.name)
+    local new_count = entry and lists.change_count(list, lists.entry_id(entry), delta)
     if not new_count then
       notify(player, {"hsl.not-on-list", display}, true)
-      refresh(player)
-      return
-    end
-    if new_count == 0 then
+    elseif new_count == 0 then
       notify(player, {"hsl.removed", display})
     else
       notify(player, {"hsl.reduced", -delta, display, new_count})
     end
-    after_list_change(player)
+    refresh(player)
     return
   end
 
-  local entry
-  if candidate then
-    entry = add_to_entries(entries, candidate.item, candidate.name, delta)
-    notify(player, {"hsl.added", delta, display, entry.count})
-  elseif machine_candidate then
-    -- Not hand-craftable: pin its machine recipe, so its inputs are collected.
-    entry = add_to_entries(entries, item_name, machine_candidate.name, delta)
-    local machine = pick_machine(make_view_ctx(player, list), machine_candidate)
-    local where = (machine == "hand" or not machine) and {"hsl.status-machine"}
-      or {"hsl.made-in", entity_localised_name(machine.name)}
-    notify(player, {"hsl.added-machine", delta, display, entry.count, where})
-  elseif item_name and prototypes.item[item_name] then
-    -- No recipe to make it from (ores, ...): pin it as something to collect. A hovered
-    -- recipe becomes the recipe shown when the item is unfolded.
-    entry = add_to_entries(entries, item_name, nil, delta)
-    if target.recipe and get_machine_index().by_recipe[target.recipe]
-        and get_machine_index().by_recipe[target.recipe][item_name] then
-      list.recipe_choice[item_name] = target.recipe
-    end
-    notify(player, {"hsl.added-collect", delta, display, entry.count})
-  else
+  if not (item_name and prototypes.item[item_name]) then
     notify(player, {"hsl.cannot-not-item"}, true)
     refresh(player)
     return
   end
-  show_window(player, true) -- after_list_change refreshes it
-  after_list_change(player)
-end
-
--- Recipe a collect entry would switch to ("collect its inputs"), or nil.
-local function inputs_candidate(ctx, item_name)
-  local candidate = unfold_candidate(ctx, item_name)
-  if candidate and candidate.priority < BYPRODUCT_PRIORITY then return candidate end
-  return nil
+  local entry = lists.add(list, item_name, candidate and candidate.name, delta)
+  if not candidate then
+    -- No recipe to make it from (ores, ...): the item itself is collected.
+    notify(player, {"hsl.added-collect", delta, display, entry.count})
+  elseif by_hand then
+    notify(player, {"hsl.added", delta, display, entry.count})
+  else
+    -- Not hand-craftable: its recipe is pinned anyway, so its inputs are collected.
+    local machine = catalog.machine_for(player, candidate)
+    local where = (machine == "hand" or not machine) and {"hsl.status-machine"}
+      or {"hsl.made-in", entity_localised_name(machine.name)}
+    notify(player, {"hsl.added-machine", delta, display, entry.count, where})
+  end
+  show_window(player)
 end
 
 -- Switches an entry between "collect its inputs" (recipe entry) and "collect the item itself"
 -- (collect entry), keeping the count. Returns true if it changed.
 local function toggle_entry_mode(player, id)
-  local list = get_player_list(player)
-  local entries = list.entries
-  local i, entry = find_entry(entries, id)
+  local list = lists.of(player)
+  local entry = lists.find(list, id)
   if not entry then return false end
-  local new_recipe = nil
   if entry.recipe then
-    list.recipe_choice[entry.item] = entry.recipe
-  else
-    local candidate = inputs_candidate(make_view_ctx(player, list), entry.item)
-    if not candidate then return false end
-    new_recipe = candidate.name
+    -- Remember the recipe, so switching back (and unfolding) uses it again.
+    lists.choose_recipe(list, entry.item, entry.recipe)
+    return lists.set_recipe(list, id, nil)
   end
-  local _, existing = find_entry(entries, new_recipe or ("@" .. entry.item))
-  if existing then
-    existing.count = existing.count + entry.count
-    table.remove(entries, i)
-  else
-    entry.recipe = new_recipe -- keeps its place in the list
-  end
-  return true
+  local candidate = catalog.inputs_recipe(player, entry.item, list.recipe_choice[entry.item])
+  if not candidate then return false end
+  return lists.set_recipe(list, id, candidate.name)
 end
 
 --------------------------------------------------------------------------------------------
@@ -1229,8 +728,21 @@ local function hand_sprite()
   return HAND_SPRITE
 end
 
+-- Everything one window refresh needs to decide how items are unfolded.
+local function make_view_ctx(player, list)
+  return {player = player, list = list, buildable = {}}
+end
+
+local function unfold_candidate(ctx, item_name)
+  return catalog.unfold_recipe(ctx.player, item_name, ctx.list.recipe_choice[item_name])
+end
+
+local function pick_machine(ctx, candidate)
+  return catalog.machine_for(ctx.player, candidate, ctx.buildable)
+end
+
 local function unfold_tooltip(ctx, item_name, candidate, machine, others)
-  local options = unfold_options(item_name)
+  local options = catalog.options(item_name)
   local position = 1
   for i, option in ipairs(options) do
     if option.name == candidate.name then position = i break end
@@ -1247,7 +759,7 @@ local function unfold_tooltip(ctx, item_name, candidate, machine, others)
   else
     made_in = {"hsl.tt-no-machine"}
   end
-  local locked = recipe_usable(ctx.force, candidate.name) and "" or {"", "\n", {"hsl.tt-locked"}}
+  local locked = catalog.usable(ctx.player.force, candidate.name) and "" or {"", "\n", {"hsl.tt-locked"}}
   local help = #options > 1 and {"hsl.tt-unfold-help-switch"} or {"hsl.tt-unfold-help"}
   return {"", {"hsl.tt-recipe", recipe_localised_name(candidate.name), position, #options}, "\n",
     made_in, locked, "\n", help}
@@ -1276,7 +788,7 @@ local function unfold_button(ctx, parent, item_name, candidate, size)
     mouse_button_filter = {"left", "right"},
   })
   set_size(button, size)
-  if ctx.unfolded[item_name] then pcall(function() button.toggled = true end) end
+  if ctx.list.unfolded[item_name] then pcall(function() button.toggled = true end) end
   return button, machine
 end
 
@@ -1288,7 +800,7 @@ local function render_tree(ctx, parent, rows, depth, path)
     if candidate then unfold_button(ctx, line, row.name, candidate, 24) else spacer(line, 24) end
     name_label(line, row.type, row.name, math.max(100, NAME_WIDTH - depth * TREE_INDENT))
     local amount = colored_label(line, {"hsl.tree-amount", format_amount(row.amount)}, COLOR_DIM)
-    if candidate and ctx.unfolded[row.name] then
+    if candidate and ctx.list.unfolded[row.name] then
       if path[row.name] or depth >= MAX_TREE_DEPTH then
         colored_label(line, {"hsl.tree-cycle"}, COLOR_DIM)
       else
@@ -1306,13 +818,12 @@ local function render_targets(player, ctx, body, plan)
   section_heading(body, {"hsl.targets"})
   local d = pdata(player.index)
   local count_tip = {"hsl.count-tooltip"}
-  local mi = get_machine_index()
   local expand_sprite = valid_sprite("utility/expand")
   local collapse_sprite = valid_sprite("utility/collapse")
 
   for _, status in ipairs(plan.statuses) do
     local entry = status.entry
-    local id = entry_id(entry)
+    local id = lists.entry_id(entry)
     local line = row_flow(body, 0)
     local tree_candidate, tree_open
 
@@ -1325,14 +836,13 @@ local function render_targets(player, ctx, body, plan)
       local sprite = open and collapse_sprite or expand_sprite
       if sprite then spec.sprite = sprite else spec.type = "button"; spec.caption = open and "v" or ">" end
       set_size(add(line, spec), 28)
-      local by_recipe = mi.by_recipe[entry.recipe]
-      tree_candidate = (by_recipe and by_recipe[entry.item]) or status.candidate
+      tree_candidate = status.candidate
       tree_open = open
     else
       tree_candidate = unfold_candidate(ctx, entry.item)
       if tree_candidate then
         unfold_button(ctx, line, entry.item, tree_candidate, 28)
-        tree_open = ctx.unfolded[entry.item] == true
+        tree_open = ctx.list.unfolded[entry.item] == true
       else
         spacer(line, 28)
       end
@@ -1403,7 +913,7 @@ local function render_targets(player, ctx, body, plan)
     status_label.tooltip = status_label.caption -- full text if it gets cut off
 
     -- Switch between "collect its inputs" and "collect the item itself".
-    if is_recipe or inputs_candidate(ctx, entry.item) then
+    if is_recipe or catalog.inputs_recipe(player, entry.item, ctx.list.recipe_choice[entry.item]) then
       local spec = {type = "sprite-button", style = "tool_button",
         tooltip = is_recipe and {"hsl.mode-to-collect"} or {"hsl.mode-to-inputs"},
         tags = {hsl_action = "mode", id = id}}
@@ -1447,7 +957,7 @@ local function render_raws(ctx, body, plan)
     else
       colored_label(line, {"hsl.have-need", row.have, row.need}, COLOR_DONE, nil, tags)
     end
-    if candidate and ctx.unfolded[row.name] then
+    if candidate and ctx.list.unfolded[row.name] then
       local children = tree_children(candidate, row.need)
       render_tree(ctx, body, children, 1, {[row.name] = true})
     end
@@ -1502,7 +1012,8 @@ refresh = function(player)
 
   local body = frame.hsl_inner.hsl_scroll.hsl_body
   body.clear()
-  local list = get_player_list(player)
+  local list = lists.of(player)
+  d.list_version = list.version
   local entries = list.entries
   local footer = frame.hsl_footer
   footer.hsl_craft_all.enabled = #entries > 0
@@ -1558,25 +1069,25 @@ end
 -- Left click: fold in/out (for every occurrence). Right click: next recipe.
 local function handle_unfold_click(player, item_name, right_click)
   if type(item_name) ~= "string" then return end
-  local list = get_player_list(player)
+  local list = lists.of(player)
   if right_click then
-    local options = unfold_options(item_name)
+    local options = catalog.options(item_name)
     if #options == 0 then return end
-    local ctx = make_view_ctx(player, list)
-    local current = unfold_candidate(ctx, item_name)
+    local current = catalog.unfold_recipe(player, item_name, list.recipe_choice[item_name])
     local position = 1
     for i, option in ipairs(options) do
       if current and option.name == current.name then position = i break end
     end
-    local next_option = options[position % #options + 1]
-    list.recipe_choice[item_name] = next_option.name
-    list.unfolded[item_name] = true
+    local next_position = position % #options + 1
+    local next_option = options[next_position]
+    lists.choose_recipe(list, item_name, next_option.name)
+    lists.set_unfolded(list, item_name, true)
     notify(player, {"hsl.recipe-switched", item_localised_name(item_name),
-      recipe_localised_name(next_option.name), position % #options + 1, #options})
+      recipe_localised_name(next_option.name), next_position, #options})
   else
-    list.unfolded[item_name] = (not list.unfolded[item_name]) or nil
+    lists.set_unfolded(list, item_name, not list.unfolded[item_name])
   end
-  after_list_change(player)
+  refresh(player)
 end
 
 --------------------------------------------------------------------------------------------
@@ -1584,7 +1095,7 @@ end
 --------------------------------------------------------------------------------------------
 
 local function craft_entry(player, id, quiet)
-  local _, entry = find_entry(get_entries(player), id)
+  local entry = lists.find(lists.of(player), id)
   if not entry or not entry.recipe then return 0 end
   if not has_character(player) then
     if not quiet then notify(player, {"hsl.no-character"}, true) end
@@ -1594,7 +1105,7 @@ local function craft_entry(player, id, quiet)
     if not quiet then notify(player, {"hsl.no-permission"}, true) end
     return 0
   end
-  local candidate = check_recipe(player.force, get_index(player), entry.recipe, entry.item)
+  local candidate = catalog.check_hand_recipe(player, entry.recipe, entry.item)
   if not candidate then
     if not quiet then notify(player, {"hsl.cannot-machine", item_localised_name(entry.item)}, true) end
     return 0
@@ -1611,7 +1122,7 @@ end
 
 local function craft_all(player)
   local ids = {}
-  for _, entry in ipairs(get_entries(player)) do
+  for _, entry in ipairs(lists.of(player).entries) do
     if entry.recipe then ids[#ids + 1] = entry.recipe end
   end
   local started = 0
@@ -1631,20 +1142,17 @@ end
 -- Migration / maintenance
 --------------------------------------------------------------------------------------------
 
+-- Pins from 0.5.x (storage.hsl) become list entries with the item's default recipe.
 local function migrate_old_storage()
   if type(storage.hsl) ~= "table" then return end
-  local index = get_index_for_prototype(prototypes.entity["character"])
   for player_index, state in pairs(storage.hsl) do
     local player = game.get_player(player_index)
     if player and type(state) == "table" and type(state.pinned) == "table" then
-      local entries = get_entries(player)
+      local list = lists.of(player)
       for _, old in ipairs(state.pinned) do
         if type(old.name) == "string" and prototypes.item[old.name] then
-          local candidates = index.by_item[old.name]
           local amount = math.max(1, math.floor(tonumber(old.amount) or 1))
-          local best = candidates and candidates[1]
-          local recipe = best and best.priority < BYPRODUCT_PRIORITY and best.name or nil
-          add_to_entries(entries, old.name, recipe, amount)
+          lists.add(list, old.name, catalog.default_recipe(old.name), amount)
         end
       end
       -- The old version always showed its window; keep it visible for players who used it.
@@ -1654,87 +1162,8 @@ local function migrate_old_storage()
   storage.hsl = nil
 end
 
-local function prune_lists()
-  local index = get_index_for_prototype(prototypes.entity["character"])
-  for key in pairs(storage.lists) do
-    local list = get_list(key)
-    local kept = {}
-    for _, entry in ipairs(list.entries) do
-      if type(entry.item) == "string" and prototypes.item[entry.item] and (tonumber(entry.count) or 0) > 0 then
-        if entry.recipe and not prototypes.recipe[entry.recipe] then
-          -- Recipe vanished (mod update): find a replacement hand recipe, else a machine
-          -- recipe (main product), else collect it.
-          local candidates = index.by_item[entry.item]
-          local best = candidates and candidates[1]
-          if not (best and best.priority < BYPRODUCT_PRIORITY) then
-            local machine = get_machine_index().by_item[entry.item]
-            best = machine and machine[1]
-          end
-          entry.recipe = best and best.priority < BYPRODUCT_PRIORITY and best.name or nil
-        end
-        local _, existing = find_entry(kept, entry_id(entry))
-        if existing then
-          existing.count = existing.count + entry.count
-        else
-          kept[#kept + 1] = entry
-        end
-      end
-    end
-    list.entries = kept
-    for item_name in pairs(list.unfolded) do
-      if not prototypes.item[item_name] then list.unfolded[item_name] = nil end
-    end
-    for item_name, recipe_name in pairs(list.recipe_choice) do
-      if not prototypes.item[item_name] or not prototypes.recipe[recipe_name] then
-        list.recipe_choice[item_name] = nil
-      end
-    end
-  end
-end
-
--- Copies entries and view state from one list into another (merging counts).
-local function merge_list_into(source, target)
-  for _, entry in ipairs(source.entries or EMPTY) do
-    add_to_entries(target.entries, entry.item, entry.recipe, entry.count)
-  end
-  for item_name in pairs(source.unfolded or EMPTY) do target.unfolded[item_name] = true end
-  for item_name, recipe_name in pairs(source.recipe_choice or EMPTY) do
-    target.recipe_choice[item_name] = target.recipe_choice[item_name] or recipe_name
-  end
-end
-
--- Keeps the lists in line with the hsl-share-list setting. Nothing is ever deleted: the shared
--- list stays stored (dormant) in personal mode and the personal lists stay in shared mode.
---   personal mode: a shared list that has not been handed out yet is copied ONCE to every member
---                  whose own list is empty (each player then removes what isn't theirs). The
---                  "distributed" flag stops it from coming back after a player empties their list.
---   shared mode:   an empty shared list starts as the union of the members' personal lists; the
---                  flag is reset so later changes are handed out again when sharing is switched off.
 local function sync_list_mode()
-  init_storage()
-  local shared = shared_lists()
-  for _, force in pairs(game.forces) do
-    local force_key = "force-" .. force.index
-    if shared then
-      local list = get_list(force_key)
-      list.distributed = nil
-      if #list.entries == 0 then
-        for _, player in pairs(force.players) do
-          local own = storage.lists["player-" .. player.index]
-          if own then merge_list_into(own, list) end
-        end
-      end
-    else
-      local list = storage.lists[force_key]
-      if list and not list.distributed and #(list.entries or EMPTY) > 0 then
-        for _, player in pairs(force.players) do
-          local own = get_list("player-" .. player.index)
-          if #own.entries == 0 then merge_list_into(list, own) end
-        end
-        list.distributed = true
-      end
-    end
-  end
+  lists.sync_mode()
   for _, player in pairs(game.players) do mark_dirty(player) end
 end
 
@@ -1748,14 +1177,14 @@ local function on(event_name, handler)
 end
 
 script.on_init(function()
-  init_storage()
+  storage.players = storage.players or {}
   for _, player in pairs(game.players) do update_top_button(player) end
 end)
 
 script.on_configuration_changed(function()
-  init_storage()
+  storage.players = storage.players or {}
   migrate_old_storage()
-  prune_lists()
+  lists.prune()
   sync_list_mode()
   for _, player in pairs(game.players) do
     local d = pdata(player.index)
@@ -1832,36 +1261,31 @@ script.on_event(defines.events.on_gui_click, function(event)
   elseif action == "inc" or action == "dec" then
     local step = click_step(event)
     if action == "dec" then step = -step end
-    if change_entry_count(get_entries(player), tags.id, step) then after_list_change(player) end
+    if lists.change_count(lists.of(player), tags.id, step) then refresh(player) end
   elseif action == "remove" then
-    local entries = get_entries(player)
-    local i = find_entry(entries, tags.id)
-    if i then
-      table.remove(entries, i)
-      after_list_change(player)
-    end
+    if lists.remove(lists.of(player), tags.id) then refresh(player) end
   elseif action == "open" then
     local d = pdata(player.index)
     d.open[tags.id] = (not d.open[tags.id]) or nil
     refresh(player)
   elseif action == "mode" then
-    if toggle_entry_mode(player, tags.id) then after_list_change(player) end
+    if toggle_entry_mode(player, tags.id) then refresh(player) end
   elseif action == "unfold" then
     handle_unfold_click(player, tags.item, event.button == defines.mouse_button_type.right)
   elseif action == "craft" then
     craft_entry(player, tags.id, false)
-    after_list_change(player)
+    refresh(player)
   elseif action == "craft_all" then
     craft_all(player)
-    after_list_change(player)
+    refresh(player)
   elseif action == "clear" then
     if not event.control then
       notify(player, {"hsl.clear-confirm"})
       refresh(player)
       return
     end
-    get_player_list(player).entries = {}
-    after_list_change(player)
+    lists.clear(lists.of(player))
+    refresh(player)
   end
 end)
 
@@ -1886,19 +1310,16 @@ on("on_pre_player_crafted_item", function(event)
   local player = game.get_player(event.player_index)
   if not (player and event.recipe and event.recipe.valid) then return end
   if not user_setting(player, "hsl-auto-remove", true) then return end
-  local entries = get_entries(player)
-  local _, entry = find_entry(entries, event.recipe.name)
+  local list = lists.of(player)
+  local entry = lists.find(list, event.recipe.name)
   if not entry then return end
-  local candidate = get_index(player).by_recipe[entry.recipe]
-  candidate = candidate and candidate[entry.item]
+  local candidate = catalog.candidate(entry.recipe, entry.item)
   local yield = candidate and candidate.yield or 1
-  local before = entry.count
-  local removed = math.min(before, math.floor((event.queued_count or 0) * yield + EPS))
+  local removed = math.min(entry.count, math.floor((event.queued_count or 0) * yield + EPS))
   if removed <= 0 then return end
-  change_entry_count(entries, entry.recipe, -removed)
+  lists.change_count(list, entry.recipe, -removed)
   local d = pdata(player.index)
   d.tracked[entry.recipe] = {item = entry.item, count = ((d.tracked[entry.recipe] or EMPTY).count or 0) + removed, yield = yield}
-  mark_key_dirty(list_key(player))
 end)
 
 -- Cancelling a craft that was taken from the list puts it back.
@@ -1912,8 +1333,7 @@ on("on_player_cancelled_crafting", function(event)
   if restore <= 0 then return end
   tracked.count = tracked.count - restore
   if tracked.count <= 0 then d.tracked[event.recipe.name] = nil end
-  add_to_entries(get_entries(player), tracked.item, event.recipe.name, restore)
-  mark_key_dirty(list_key(player))
+  lists.add(lists.of(player), tracked.item, event.recipe.name, restore)
 end)
 
 -- Once a tracked craft finishes it can no longer be cancelled.
@@ -1942,13 +1362,10 @@ on("on_technology_effects_reset", function(event) mark_force_dirty(event.force) 
 on("on_force_reset", function(event) mark_force_dirty(event.force) end)
 
 on("on_forces_merged", function(event)
-  init_storage()
-  local source = storage.lists["force-" .. tostring(event.source_index)]
-  if not source then return end
-  storage.lists["force-" .. tostring(event.source_index)] = nil
-  if not (event.destination and event.destination.valid) then return end
-  merge_list_into(source, get_list("force-" .. event.destination.index))
-  mark_force_dirty(event.destination)
+  local destination = event.destination
+  local valid = destination and destination.valid
+  lists.forces_merged(event.source_index, valid and destination.index or nil)
+  if valid then mark_force_dirty(destination) end
 end)
 
 on("on_player_changed_force", dirty_player)
@@ -1966,9 +1383,8 @@ on("on_player_joined_game", function(event)
 end)
 
 on("on_player_removed", function(event)
-  init_storage()
-  storage.players[event.player_index] = nil
-  storage.lists["player-" .. event.player_index] = nil
+  if storage.players then storage.players[event.player_index] = nil end
+  lists.player_removed(event.player_index)
 end)
 
 on("on_runtime_mod_setting_changed", function(event)
@@ -1989,9 +1405,11 @@ script.on_nth_tick(REFRESH_INTERVAL, function(event)
       d.message = nil
       d.dirty = true
     end
-    if d.dirty and d.visible then
+    if d.visible then
       local player = game.get_player(player_index)
-      if player and player.connected then refresh(player) end
+      if player and player.connected and (d.dirty or d.list_version ~= lists.of(player).version) then
+        refresh(player)
+      end
     end
   end
 end)
@@ -2005,62 +1423,35 @@ end)
 
 if script.active_mods["factorio-test"] then
   HSL_TEST = {
-    -- prototype helpers / indexes
-    make_candidates = make_candidates,
-    product_amount = product_amount,
-    recipe_categories = recipe_categories,
-    first_placeable_item = first_placeable_item,
-    get_index = get_index,
-    get_index_for_prototype = get_index_for_prototype,
-    get_machine_index = get_machine_index,
-    find_recipe_for_item = find_recipe_for_item,
-    check_recipe = check_recipe,
-    recipe_usable = recipe_usable,
-    BYPRODUCT_PRIORITY = BYPRODUCT_PRIORITY,
-    -- unfolding
-    make_view_ctx = make_view_ctx,
-    unfold_options = unfold_options,
-    unfold_candidate = unfold_candidate,
-    pick_machine = pick_machine,
-    tree_children = tree_children,
-    handle_unfold_click = handle_unfold_click,
+    catalog = catalog,
+    lists = lists,
     -- calculation
     compute_plan = compute_plan,
+    classify_entry = classify_entry,
     ceil_crafts = ceil_crafts,
+    tree_children = tree_children,
     format_amount = format_amount,
-    make_inventory_counter = make_inventory_counter,
     -- hover resolution
     target_from_prototype_data = target_from_prototype_data,
     target_from_sprite_path = target_from_sprite_path,
     target_from_entity = target_from_entity,
     target_from_world_position = target_from_world_position,
-    resolve_target = resolve_target,
-    machine_candidate_for = machine_candidate_for,
-    -- list manipulation / storage
-    entry_id = entry_id,
-    find_entry = find_entry,
-    add_to_entries = add_to_entries,
-    change_entry_count = change_entry_count,
+    -- actions
     pin_target = pin_target,
     toggle_entry_mode = toggle_entry_mode,
-    classify_entry = classify_entry,
+    handle_unfold_click = handle_unfold_click,
+    craft_entry = craft_entry,
+    craft_all = craft_all,
+    -- storage
     pdata = pdata,
-    list_key = list_key,
-    get_list = get_list,
-    get_player_list = get_player_list,
-    get_entries = get_entries,
-    merge_list_into = merge_list_into,
-    prune_lists = prune_lists,
     sync_list_mode = sync_list_mode,
     migrate_old_storage = migrate_old_storage,
-    -- GUI / crafting
+    -- GUI
     WINDOW = WINDOW,
     refresh = refresh,
     show_window = show_window,
     hide_window = hide_window,
     get_window = get_window,
-    craft_entry = craft_entry,
-    craft_all = craft_all,
   }
 
   local files = {

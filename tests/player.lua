@@ -4,6 +4,7 @@
 
 local H = require("__handcraft-shopping-list__/tests/helpers")
 local api = H.api
+local lists = H.lists
 
 H.isolate()
 
@@ -42,11 +43,11 @@ describe("window", function()
     if not player then return end
     unlock(player, {"iron-gear-wheel"})
     window_was_visible(player)
-    api.get_player_list(player).entries = {}
+    lists.clear(lists.of(player))
 
     api.pin_target(player, {item = "iron-gear-wheel"}, 2)
 
-    local entries = api.get_entries(player)
+    local entries = lists.of(player).entries
     H.eq(#entries, 1, "entry count")
     H.eq(entries[1], {item = "iron-gear-wheel", recipe = "iron-gear-wheel", count = 2})
     local window = api.get_window(player)
@@ -58,11 +59,11 @@ describe("window", function()
     local player = real_player()
     if not player then return end
     window_was_visible(player)
-    api.get_player_list(player).entries = {}
+    lists.clear(lists.of(player))
 
     api.pin_target(player, {item = "iron-plate"}, 1)
 
-    H.eq(api.get_entries(player)[1], {item = "iron-plate", recipe = "iron-plate", count = 1})
+    H.eq(lists.of(player).entries[1], {item = "iron-plate", recipe = "iron-plate", count = 1})
     H.eq(api.pdata(player.index).message.text[1], "hsl.added-machine")
   end)
 
@@ -70,11 +71,11 @@ describe("window", function()
     local player = real_player()
     if not player then return end
     window_was_visible(player)
-    api.get_player_list(player).entries = {}
+    lists.clear(lists.of(player))
 
     api.pin_target(player, {item = "iron-ore"}, 1)
 
-    H.eq(api.get_entries(player)[1], {item = "iron-ore", count = 1})
+    H.eq(lists.of(player).entries[1], {item = "iron-ore", count = 1})
     H.eq(api.pdata(player.index).message.text[1], "hsl.added-collect")
   end)
 
@@ -83,20 +84,43 @@ describe("window", function()
     if not player then return end
     unlock(player, {"iron-gear-wheel", "electronic-circuit", "copper-cable", "assembling-machine-1"})
     window_was_visible(player)
-    local list = api.get_player_list(player)
-    list.entries = {}
-    api.add_to_entries(list.entries, "assembling-machine-1", "assembling-machine-1", 1)
-    api.add_to_entries(list.entries, "iron-plate", nil, 5)
-    api.add_to_entries(list.entries, "plastic-bar", "plastic-bar", 2) -- machine entry with a fluid
+    local list = lists.of(player)
+    lists.clear(list)
+    lists.add(list, "assembling-machine-1", "assembling-machine-1", 1)
+    lists.add(list, "iron-plate", nil, 5)
+    lists.add(list, "plastic-bar", "plastic-bar", 2) -- machine entry with a fluid
     api.pdata(player.index).open["plastic-bar"] = true
-    list.unfolded["iron-plate"] = true
-    list.unfolded["electronic-circuit"] = true
+    lists.set_unfolded(list, "iron-plate", true)
+    lists.set_unfolded(list, "electronic-circuit", true)
     api.pdata(player.index).open["assembling-machine-1"] = true
     api.pdata(player.index).show_intermediates = true
 
     api.show_window(player)
 
     H.truthy(#api.get_window(player).hsl_inner.hsl_scroll.hsl_body.children > 5, "rows rendered")
+  end)
+end)
+
+describe("shared lists", function()
+  test("a list change made elsewhere redraws the window within one refresh interval", function()
+    local player = real_player()
+    if not player then return end
+    window_was_visible(player)
+    local list = lists.of(player)
+    lists.clear(list)
+    api.show_window(player)
+    local body = api.get_window(player).hsl_inner.hsl_scroll.hsl_body
+    local before = #body.children
+
+    -- Like another player on a shared list: change the list, but neither refresh this player
+    -- nor mark them dirty. Only the list's version tells the window to redraw.
+    lists.add(list, "iron-plate", nil, 3)
+    api.pdata(player.index).dirty = false
+
+    after_ticks(11, function()
+      H.eq(api.pdata(player.index).list_version, list.version, "window drew the new version")
+      H.truthy(#body.children > before, "row added")
+    end)
   end)
 end)
 
@@ -116,13 +140,13 @@ describe("crafting", function()
     after_test(function()
       inventory.remove{name = "iron-plate", count = 4}
     end)
-    api.get_player_list(player).entries = {}
-    api.add_to_entries(api.get_entries(player), "iron-gear-wheel", "iron-gear-wheel", 2)
+    lists.clear(lists.of(player))
+    lists.add(lists.of(player), "iron-gear-wheel", "iron-gear-wheel", 2)
 
     local started = api.craft_entry(player, "iron-gear-wheel", true)
 
     H.eq(started, 2, "crafts started")
-    H.eq(#api.get_entries(player), 0, "removed from the list")
+    H.eq(#lists.of(player).entries, 0, "removed from the list")
 
     local queue_index
     for _, queued in ipairs(player.character.crafting_queue or {}) do
@@ -131,7 +155,7 @@ describe("crafting", function()
     H.truthy(queue_index, "gear craft queued")
     player.character.cancel_crafting{index = queue_index, count = 2}
 
-    local entries = api.get_entries(player)
+    local entries = lists.of(player).entries
     H.eq(#entries, 1, "back on the list")
     H.eq(entries[1].count, 2, "count restored")
   end)

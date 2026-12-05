@@ -9,6 +9,8 @@
 local H = {}
 
 H.api = HSL_TEST
+H.catalog = HSL_TEST.catalog
+H.lists = HSL_TEST.lists
 H.MOCK_INDEX = 65000
 H.TEST_FORCE = "hsl-test"
 

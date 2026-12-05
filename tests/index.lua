@@ -1,14 +1,10 @@
--- Hand-craft index and recipe choice, against the base game's prototypes.
+-- Recipe catalog: hand-craftability and recipe selection, against the base game's prototypes.
 -- (Only registered when Pyanodons is not active.)
 
 local H = require("__handcraft-shopping-list__/tests/helpers")
-local api = H.api
+local catalog = H.catalog
 
 H.isolate()
-
-local function index()
-  return api.get_index(H.mock_player())
-end
 
 describe("base recipes the other tests rely on", function()
   local function ingredients(name)
@@ -29,46 +25,36 @@ describe("base recipes the other tests rely on", function()
   end)
 end)
 
-describe("hand-craft index", function()
+describe("hand_craftable", function()
   test("uses the character's crafting categories only", function()
-    local idx = index()
-    H.truthy(idx.by_recipe["iron-gear-wheel"], "crafting recipe is hand-craftable")
-    H.falsy(idx.by_recipe["iron-plate"], "smelting is not")
-    H.falsy(idx.by_recipe["engine-unit"], "advanced-crafting is not")
+    local player = H.mock_player()
+    H.truthy(catalog.hand_craftable(player, "iron-gear-wheel"), "crafting recipe is hand-craftable")
+    H.falsy(catalog.hand_craftable(player, "iron-plate"), "smelting is not")
+    H.falsy(catalog.hand_craftable(player, "engine-unit"), "advanced-crafting is not")
   end)
 
   test("fluid recipes (chemistry) are not hand-craftable", function()
-    H.falsy(index().by_recipe["plastic-bar"], "plastic-bar")
-    H.falsy(index().by_recipe["sulfur"], "sulfur")
-  end)
-
-  test("records every item some recipe produces", function()
-    local idx = index()
-    H.truthy(idx.produced["iron-plate"], "iron-plate")
-    H.truthy(idx.produced["engine-unit"], "engine-unit")
-  end)
-
-  test("is cached per character prototype", function()
-    H.truthy(index() == index(), "same table")
+    H.falsy(catalog.hand_craftable(H.mock_player(), "plastic-bar"), "plastic-bar")
+    H.falsy(catalog.hand_craftable(H.mock_player(), "sulfur"), "sulfur")
   end)
 
   test("without a character the 'character' prototype is used", function()
-    H.truthy(api.get_index(H.mock_player(nil)) == api.get_index_for_prototype(prototypes.entity["character"]))
+    H.truthy(catalog.hand_craftable(H.mock_player(nil), "iron-gear-wheel"))
   end)
 end)
 
-describe("find_recipe_for_item", function()
+describe("hand_recipe", function()
   test("hand-craftable item", function()
-    local candidate = api.find_recipe_for_item(H.force(), index(), "iron-gear-wheel", true)
+    local candidate = catalog.hand_recipe(H.mock_player(), "iron-gear-wheel", true)
     H.eq(candidate and candidate.name, "iron-gear-wheel")
     H.eq(candidate.yield, 1)
   end)
 
   test("reason 'machine' for items made only in machines", function()
-    local candidate, reason = api.find_recipe_for_item(H.force(), index(), "iron-plate", true)
+    local candidate, reason = catalog.hand_recipe(H.mock_player(), "iron-plate", true)
     H.eq(candidate, nil)
     H.eq(reason, "machine")
-    H.eq(select(2, api.find_recipe_for_item(H.force(), index(), "engine-unit", false)), "machine")
+    H.eq(select(2, catalog.hand_recipe(H.mock_player(), "engine-unit", false)), "machine")
   end)
 
   test("reason 'no-recipe' for raw resources", function()
@@ -77,28 +63,84 @@ describe("find_recipe_for_item", function()
       print("skipped: quality mod adds recycling recipes")
       return
     end
-    H.eq(select(2, api.find_recipe_for_item(H.force(), index(), "iron-ore", true)), "no-recipe")
+    H.eq(select(2, catalog.hand_recipe(H.mock_player(), "iron-ore", true)), "no-recipe")
   end)
 
   test("reason 'locked' when the recipe is not unlocked", function()
     local force = H.force()
     force.recipes["iron-gear-wheel"].enabled = false
-    local candidate, reason = api.find_recipe_for_item(force, index(), "iron-gear-wheel", true)
+    local candidate, reason = catalog.hand_recipe(H.mock_player(), "iron-gear-wheel", true)
     force.recipes["iron-gear-wheel"].enabled = true
     H.eq(candidate, nil)
     H.eq(reason, "locked")
   end)
 end)
 
-describe("check_recipe", function()
+describe("check_hand_recipe", function()
   test("accepts a hand recipe for its item", function()
-    H.truthy(api.check_recipe(H.force(), index(), "iron-gear-wheel", "iron-gear-wheel"))
+    H.truthy(catalog.check_hand_recipe(H.mock_player(), "iron-gear-wheel", "iron-gear-wheel"))
   end)
   test("reports removed prototypes", function()
-    H.eq(select(2, api.check_recipe(H.force(), index(), "hsl-no-such-recipe", "iron-plate")), "removed")
-    H.eq(select(2, api.check_recipe(H.force(), index(), "iron-gear-wheel", "hsl-no-such-item")), "removed")
+    H.eq(select(2, catalog.check_hand_recipe(H.mock_player(), "hsl-no-such-recipe", "iron-plate")), "removed")
+    H.eq(select(2, catalog.check_hand_recipe(H.mock_player(), "iron-gear-wheel", "hsl-no-such-item")), "removed")
   end)
   test("reports machine recipes", function()
-    H.eq(select(2, api.check_recipe(H.force(), index(), "iron-plate", "iron-plate")), "machine")
+    H.eq(select(2, catalog.check_hand_recipe(H.mock_player(), "iron-plate", "iron-plate")), "machine")
+  end)
+end)
+
+describe("recipe_item", function()
+  test("main product, or nil without item products", function()
+    H.eq(catalog.recipe_item("iron-gear-wheel"), "iron-gear-wheel")
+    H.eq(catalog.recipe_item("basic-oil-processing"), nil)
+    H.eq(catalog.recipe_item("hsl-no-such-recipe"), nil)
+  end)
+end)
+
+-- Which recipe each purpose picks. pin_recipe returns (candidate, by_hand); nil = collect it.
+describe("pin_recipe", function()
+  for _, case in ipairs({
+    -- item,             hovered recipe, choice,                       expected recipe, by hand
+    {"iron-gear-wheel",  nil,            nil,                          "iron-gear-wheel", true},
+    {"iron-plate",       nil,            nil,                          "iron-plate",      false},
+    {"plastic-bar",      nil,            nil,                          "plastic-bar",     false},
+    {"iron-plate",       "iron-plate",   nil,                          "iron-plate",      false},
+    -- the right-click choice is what the unfold button shows, so a pin uses it too
+    {"solid-fuel",       nil,            "solid-fuel-from-heavy-oil",  "solid-fuel-from-heavy-oil", false},
+    -- a hovered recipe wins over the choice
+    {"solid-fuel",       "solid-fuel-from-light-oil", "solid-fuel-from-heavy-oil", "solid-fuel-from-light-oil", false},
+  }) do
+    local item, hovered, choice, expected, by_hand = case[1], case[2], case[3], case[4], case[5]
+    test(item .. (hovered and (" hovering " .. hovered) or "") .. (choice and (" choice " .. choice) or ""), function()
+      local candidate, hand = catalog.pin_recipe(H.mock_player(), item, hovered, choice)
+      H.eq(candidate and candidate.name, expected, "recipe")
+      H.eq(hand, by_hand, "by hand")
+    end)
+  end
+
+  test("items without a recipe give nil (collect them)", function()
+    if script.active_mods["quality"] then
+      print("skipped: quality mod adds recycling recipes for ores")
+      return
+    end
+    H.eq(catalog.pin_recipe(H.mock_player(), "iron-ore"), nil)
+  end)
+
+  test("a locked hand recipe gives a machine entry (Space Age: an unlocked casting recipe)", function()
+    local force = H.force()
+    force.recipes["iron-gear-wheel"].enabled = false
+    local ok, candidate, by_hand = pcall(catalog.pin_recipe, H.mock_player(), "iron-gear-wheel")
+    force.recipes["iron-gear-wheel"].enabled = true
+    assert(ok, candidate)
+    H.eq(candidate and candidate.item, "iron-gear-wheel")
+    H.eq(by_hand, false)
+  end)
+end)
+
+describe("default_recipe", function()
+  test("hand recipe, else main machine recipe, else nil", function()
+    H.eq(catalog.default_recipe("iron-gear-wheel"), "iron-gear-wheel")
+    H.eq(catalog.default_recipe("iron-plate"), "iron-plate")
+    if not script.active_mods["quality"] then H.eq(catalog.default_recipe("iron-ore"), nil) end
   end)
 end)

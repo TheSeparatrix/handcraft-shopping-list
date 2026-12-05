@@ -3,6 +3,7 @@
 
 local H = require("__handcraft-shopping-list__/tests/helpers")
 local api = H.api
+local catalog = H.catalog
 
 local function recipe(spec)
   spec.ingredients = spec.ingredients or {}
@@ -19,30 +20,30 @@ end
 
 describe("product_amount", function()
   test("plain amount", function()
-    H.eq(api.product_amount{amount = 3}, 3)
+    H.eq(catalog.product_amount{amount = 3}, 3)
   end)
   test("average of amount_min and amount_max", function()
-    H.eq(api.product_amount{amount_min = 1, amount_max = 4}, 2.5)
+    H.eq(catalog.product_amount{amount_min = 1, amount_max = 4}, 2.5)
   end)
   test("probability and extra_count_fraction", function()
-    H.eq(api.product_amount{amount = 2, probability = 0.5, extra_count_fraction = 0.25}, 1.25)
+    H.eq(catalog.product_amount{amount = 2, probability = 0.5, extra_count_fraction = 0.25}, 1.25)
   end)
   test("independent_probability wins over probability", function()
-    H.eq(api.product_amount{amount = 4, independent_probability = 0.25, probability = 1}, 1)
+    H.eq(catalog.product_amount{amount = 4, independent_probability = 0.25, probability = 1}, 1)
   end)
 end)
 
 describe("make_candidates", function()
   test("one candidate per item product, fluids are ignored", function()
-    local candidates = api.make_candidates("r", recipe{
+    local candidates = catalog.make_candidates("r", recipe{
       ingredients = {item("a", 1)},
       products = {item("x", 1), item("y", 2), {type = "fluid", name = "water", amount = 10}},
-    }, false)
+    })
     H.eq(#candidates, 2, "candidate count")
   end)
 
   test("priority: own name 0, main product 1, single product 2, byproduct 3", function()
-    local own = api.make_candidates("x", recipe{products = {item("x", 1), item("y", 1)}}, false)
+    local own = catalog.make_candidates("x", recipe{products = {item("x", 1), item("y", 1)}})
     local by_item = H.by_name((function()
       local rows = {}
       for _, c in ipairs(own) do rows[#rows + 1] = {name = c.item, priority = c.priority} end
@@ -51,52 +52,52 @@ describe("make_candidates", function()
     H.eq(by_item.x.priority, 0, "recipe named after the item")
     H.eq(by_item.y.priority, 3, "byproduct")
 
-    local main = api.make_candidates("r", recipe{
+    local main = catalog.make_candidates("r", recipe{
       products = {item("x", 1), item("y", 1)}, main_product = {type = "item", name = "y"},
-    }, false)
+    })
     for _, c in ipairs(main) do
       if c.item == "y" then H.eq(c.priority, 1, "main product") end
     end
 
-    local single = api.make_candidates("r", recipe{products = {item("x", 1)}}, false)
+    local single = catalog.make_candidates("r", recipe{products = {item("x", 1)}})
     H.eq(single[1].priority, 2, "single product")
   end)
 
   test("catalysts: only the net gain counts and the item is not an ingredient", function()
-    local candidates = api.make_candidates("kovarex", recipe{
+    local candidates = catalog.make_candidates("kovarex", recipe{
       ingredients = {item("u235", 40), item("u238", 5)},
       products = {item("u235", 41), item("u238", 2)},
-    }, false)
+    })
     local u235
     for _, c in ipairs(candidates) do if c.item == "u235" then u235 = c end end
     H.truthy(u235, "u235 candidate")
     H.eq(u235.yield, 1, "net yield")
-    H.eq(u235.ingredients, {{name = "u238", amount = 5}}, "ingredients")
+    H.eq(u235.ingredients, {{name = "u238", amount = 5, type = "item"}}, "ingredients")
     -- u238 is consumed more than produced: no candidate.
     H.eq(#candidates, 1, "candidate count")
   end)
 
   test("same product listed twice is added up", function()
-    local candidates = api.make_candidates("r", recipe{products = {item("x", 1), item("x", 2)}}, false)
+    local candidates = catalog.make_candidates("r", recipe{products = {item("x", 1), item("x", 2)}})
     H.eq(#candidates, 1)
     H.eq(candidates[1].yield, 3)
   end)
 
-  test("with_types keeps ingredient types (machine index)", function()
-    local candidates = api.make_candidates("r", recipe{
+  test("ingredient types are kept (fluids for machine recipes)", function()
+    local candidates = catalog.make_candidates("r", recipe{
       ingredients = {item("a", 1), {type = "fluid", name = "water", amount = 10}},
       products = {item("x", 1)},
-    }, true)
+    })
     H.eq(candidates[1].ingredients[2], {name = "water", amount = 10, type = "fluid"})
   end)
 
   test("recipe flags default to true and are copied", function()
-    local plain = api.make_candidates("r", recipe{products = {item("x", 1)}}, false)[1]
+    local plain = catalog.make_candidates("r", recipe{products = {item("x", 1)}})[1]
     H.truthy(plain.allow_as_intermediate and plain.allow_intermediates and plain.allow_decomposition)
-    local flagged = api.make_candidates("r", recipe{
+    local flagged = catalog.make_candidates("r", recipe{
       products = {item("x", 1)},
       allow_as_intermediate = false, allow_intermediates = false, allow_decomposition = false,
-    }, false)[1]
+    })[1]
     H.falsy(flagged.allow_as_intermediate or flagged.allow_intermediates or flagged.allow_decomposition)
   end)
 end)

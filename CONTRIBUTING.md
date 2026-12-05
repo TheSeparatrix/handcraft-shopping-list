@@ -34,16 +34,23 @@ Useful API pages:
 | `info.json` | – | Mod metadata. `version` must match the zip/folder name suffix. |
 | `settings.lua` | settings | The three mod settings (`hsl-share-list`, `hsl-auto-remove`, `hsl-show-button`). `hsl-share-list` replaced `hsl-shared-list` (default on) in 0.7.1, so old saves fall back to personal lists. |
 | `data.lua` | data | Four `custom-input` hotkeys. The pin inputs set `include_selected_prototype = true`. |
-| `control.lua` | runtime | All logic: indexes, calculation, hover resolution, GUI, events. |
+| `control.lua` | runtime | Calculation, hover resolution, pinning, GUI, events. |
+| `scripts/catalog.lua` | runtime | Recipe catalog: candidates, machines, hand-craftability, and **every rule for which recipe makes an item**. |
+| `scripts/lists.lua` | runtime | The shopping lists (`storage.lists`): entries, entry ids, view state, merge/prune/share sync. |
 | `locale/en`, `locale/de` | – | All UI text. `[hsl]` holds the GUI strings, plus `[controls]` and `[mod-setting-*]`. |
 | `thumbnail.png` | – | 144×144 PNG shown on the Mod Portal and in the in-game mod browser. |
 | `changelog.txt` | – | Factorio changelog format (a line of exactly 99 dashes before each version). |
 | `tests/`, `factorio-test.json`, `package.json` | – | Test suite and dev tooling (see Tests). Not part of the release zip. |
 
-`control.lua` is split into sections marked by comment banners, in this order: Storage →
-Prototype helpers → Static hand-craft index → Static machine index → Calculation → Helpers →
-Resolving what is under the cursor → List manipulation → GUI → Crafting →
-Migration/maintenance → Events.
+`control.lua` is split into sections marked by comment banners, in this order: Player state →
+Calculation → Helpers → Resolving what is under the cursor → Pinning and the mode toggle → GUI →
+Crafting → Migration/maintenance → Events → Tests.
+
+Where to look:
+
+* "Why did it pick *that* recipe?" → `scripts/catalog.lua`, section *Recipe selection*. Nothing
+  else decides which recipe makes an item.
+* "How is a list stored / changed?" → `scripts/lists.lua`. Nothing else writes `storage.lists`.
 
 ### Persistent state (`storage`)
 
@@ -55,16 +62,18 @@ storage.lists[key] = {
   },
   unfolded = { ["cdna"] = true, ... },               -- items whose inputs are folded out (view only)
   recipe_choice = { ["electronic-circuit"] = "...", ... },  -- right-click recipe choice for unfolding
+  version = int,                                     -- bumped by every change (see Refresh model)
 }
 --   key = "player-<player_index>" by default
---         "force-<force_index>"   if hsl-share-list is on    -> see list_key(player)
---   sync_list_mode() (on_configuration_changed and when the setting changes) converts between
+--         "force-<force_index>"   if hsl-share-list is on    -> see lists.key(player)
+--   lists.sync_mode() (on_configuration_changed and when the setting changes) converts between
 --   the two without deleting anything: in personal mode a force list is copied ONCE to members
 --   with an empty list (list.distributed = true afterwards); in shared mode an empty force list
 --   starts as the union of the members' lists (and distributed is reset).
 storage.players[player_index] = {
   visible = bool,              -- window shown?
   dirty = bool,                -- needs re-render (handled by the throttled on_nth_tick)
+  list_version = int,          -- version of the list the window last showed
   location = GuiLocation,      -- window position, kept across rebuilds
   show_intermediates = bool,
   open = { [entry_id] = true },          -- hand entries whose component fold-out is open
@@ -73,77 +82,88 @@ storage.players[player_index] = {
 }
 ```
 
-* An entry's id (`entry_id`) is its recipe name for hand entries and `"@" .. item` for collect
-  entries. The GUI buttons carry this id in `tags.id`.
-* Hand entries store the **recipe** as well as the item, because the same item can have several
-  hand-craft recipes. If you pin a recipe in the crafting menu, exactly that recipe is used.
-* Collect entries are created when the hovered item (or recipe) can't be hand-crafted. A hovered
-  machine recipe is stored as that item's `recipe_choice`.
+* Only `scripts/lists.lua` changes `storage.lists`. Other code reads `list.entries`,
+  `list.unfolded` and `list.recipe_choice` and calls `lists.add`, `lists.change_count`,
+  `lists.set_recipe`, `lists.set_unfolded`, ... so `version` stays right.
+* An entry's id (`lists.entry_id`) is its recipe name for recipe entries and `"@" .. item` for
+  collect entries. The GUI buttons carry this id in `tags.id`. Only `lists.lua` builds ids.
+* Recipe entries store the **recipe** as well as the item, because the same item can have several
+  recipes. If you pin a recipe in the crafting menu, exactly that recipe is used.
+* Collect entries are created when nothing makes the hovered item (ores, wood, ...), or with the
+  mode button.
 
-### Hand-craft index (deterministic cache)
-
-`build_index(categories)` scans `prototypes.recipe` once and keeps the recipes the character can
-hand-craft:
-
-* at least one of `recipe.categories` (2.1 API; falls back to 2.0's `category`) is in the
-  character prototype's `crafting_categories`
-* not `hidden_from_player_crafting`
-* only item ingredients and item products (recipes with fluids can't be hand-crafted)
+### Recipe catalog (`scripts/catalog.lua`)
 
 `make_candidates()` creates one *candidate* per (recipe, item product) with:
 
 * `yield`: expected amount, i.e. the average of `amount_min`/`amount_max`, times
   `independent_probability`, plus `extra_count_fraction`, minus any of the same item consumed
   as an ingredient
-* the ingredients (excluding the item itself). Machine candidates also keep each ingredient's
-  `type`, so fluids are included.
+* the ingredients (excluding the item itself), each with its `type`, so fluids are included
 * the flags `allow_as_intermediate`, `allow_intermediates` and `allow_decomposition`, plus the
   recipe `categories`
 * `priority`: 0 = recipe has the item's name, 1 = the item is `main_product`,
-  2 = single-product recipe, 3 = byproduct
+  2 = single-product recipe, 3 = byproduct (`BYPRODUCT_PRIORITY`)
 
-Candidates are sorted by priority, then recipe `order`, then name.
+Candidates are sorted by priority, then recipe `order`, then name. They are shared, read-only
+tables.
 
-The index is a **file-level local** (`index_cache`), keyed by character prototype name. Pyanodons
-lets you play as Ulric, a different character prototype. If there's no character (god or editor
-mode), the `character` prototype is used. This is safe in multiplayer because the index depends
-**only on prototypes**, which can't change while a game runs. Every peer, and every reload,
-builds an identical index. Anything force-specific (`LuaRecipe.enabled` and `.hidden`) is checked
-live through `recipe_usable()`. **Don't put force or player state into these caches**, or peers
-can desync.
+Two caches, both built lazily (the recipe table takes about 120 ms with Pyanodons, 6000+ recipes):
 
-`find_recipe_for_item()` never picks byproduct candidates (priority 3) on its own. This keeps out
-Pyanodons' recycling and "-with-dirt" recipes, which otherwise turn titanium plates or sand into
-enormous trees. For intermediates it also skips candidates with `allow_decomposition = false`. In
-Pyanodons 3.1 the only hand-craftable recipe with this flag is `sand-brick`, so stone bricks are
-listed instead of sand and rich clay (players asked for this). A pinned top-level recipe is
-always crafted, whatever its flag says.
+* **Recipes** (one, global): candidates for every recipe (`catalog.candidate(recipe, item)`),
+  the non-hidden ones per item for unfolding (`catalog.options(item)`), and the buildable
+  crafting machines per category: non-hidden entities with `crafting_categories`, a non-nil
+  `energy_usage` (this excludes the character) and a placing item. Machines with `fixed_recipe`
+  only count for that recipe.
+* **Hand-craft recipes**, per character prototype: the recipes the character can hand-craft
+  (`catalog.hand_craftable(player, recipe)`):
+  * at least one of `recipe.categories` (2.1 API; falls back to 2.0's `category`) is in the
+    character prototype's `crafting_categories`
+  * not `hidden_from_player_crafting`
+  * only item ingredients and item products (recipes with fluids can't be hand-crafted)
 
-### Machine index and unfolding
+  Pyanodons lets you play as Ulric, a different character prototype. If there's no character
+  (god or editor mode), the `character` prototype is used.
 
-`get_machine_index()` is a second prototype-only cache, built lazily on the first render (about
-120 ms with Pyanodons, 6000+ recipes):
+Both caches are **file-level locals** that depend **only on prototypes**, which can't change while
+a game runs, so every peer and every reload builds identical ones. Anything force-specific
+(`LuaRecipe.enabled` and `.hidden`) is checked live through `catalog.usable()`. **Don't put force
+or player state into these caches**, or peers can desync.
 
-* `by_item[item]` / `by_recipe[recipe][item]`: candidates for **every** non-hidden recipe,
-  including fluid ingredients.
-* `machines_by_category[category]`: buildable crafting machines, i.e. non-hidden entities with
-  `crafting_categories`, a non-nil `energy_usage` (this excludes the character) and a placing
-  item. Machines with `fixed_recipe` only count for that recipe.
+`catalog.machine_for(player, candidate, cache)` returns `"hand"` if the recipe is
+hand-craftable. Otherwise it returns the first machine whose own item you can already craft, else
+the first by entity `order`, plus how many other machines could make it.
+
+### Recipe selection
+
+The end of `scripts/catalog.lua` is the only place that decides which recipe makes an item.
+Byproduct candidates (priority 3) are never picked automatically. This keeps out Pyanodons'
+recycling and "-with-dirt" recipes, which otherwise turn titanium plates or sand into enormous
+trees. Only `unfold_recipe` may show one, as a last resort.
+
+| Function | Used for | Picks |
+| --- | --- | --- |
+| `hand_recipe(player, item, for_intermediate)` | the planner, pinning | best usable hand recipe, or nil and a reason (`machine`, `no-recipe`, `byproduct`, `locked`). For intermediates it skips `allow_decomposition = false` (Py's `sand-brick`, so stone bricks are listed instead of sand and rich clay). |
+| `check_hand_recipe(player, recipe, item)` | entry status, crafting | that recipe if it can be hand-crafted now, else nil and `removed`, `machine` or `locked` |
+| `unfold_recipe(player, item, choice)` | unfold buttons and trees | the right-click `choice`; else the hand recipe the planner uses; else the first unlocked main recipe; else the first main recipe; else anything |
+| `inputs_recipe(player, item, choice)` | mode toggle "collect its inputs" | `unfold_recipe`, unless that is a byproduct recipe |
+| `pin_recipe(player, item, hovered, choice)` | pinning | a hovered recipe that makes the item; else the hand recipe; else `inputs_recipe`; else nil (collect the item) |
+| `default_recipe(item)` | vanished recipes (`lists.prune`), 0.5.x migration | the default character's best hand recipe, else the best main machine recipe, else nil |
+
+Pinning deliberately uses the recipe the unfold button shows (including a right-click choice):
+"if I see a thing, P adds its inputs". The **Collect totals** never depend on unfold state, only on
+the entries.
+
+### Unfolding
 
 Unfolding is **view-only**: `compute_plan` never looks at it.
 
-* `unfold_candidate(ctx, item)` picks the recipe used to unfold an item. In order: the
-  right-click `recipe_choice`; else the hand recipe the planner would use; else the first
-  unlocked non-byproduct recipe; else the first non-byproduct; else anything.
-* `pick_machine(ctx, candidate)` returns `"hand"` if the recipe is hand-craftable. Otherwise it
-  returns the first machine whose own item you can already craft (`machine_buildable`), else the
-  first by entity `order`, plus how many other machines could make it.
 * `tree_children(candidate, amount)` returns the candidate's direct inputs for whole crafts
   (`ceil(amount / yield)`).
 * `render_tree()` draws those rows indented and recurses into rows whose item is in
   `list.unfolded`. A `path` set stops cycles, and `MAX_TREE_DEPTH` (12) caps the depth. The
   amounts in the tree are pure requirements, with no inventory credit.
-* A tree is shown under a hand entry when its arrow is open (`pdata.open`), under a collect entry
+* A tree is shown under a recipe entry when its arrow is open (`pdata.open`), under a collect entry
   when its item is unfolded, and under Collect rows whose item is unfolded.
 * Right-click is detected through `event.button == defines.mouse_button_type.right`. The unfold
   buttons are created with `mouse_button_filter = {"left", "right"}`.
@@ -212,9 +232,9 @@ These are tried in order. Each returns `{item = name}` or `{recipe = name}`.
    `player.surface` is the surface being viewed in remote view.
 5. `player.cursor_stack`, then `player.cursor_ghost`.
 
-`resolve_target()` returns `candidate, reason, item_name, display_name`. Without a hand
-candidate, `pin_target()` adds a collect entry for `item_name`. If the target makes no item at
-all (for example a fluid-only recipe), it reports `hsl.cannot-not-item`.
+`pin_target()` turns the target into an item (`catalog.recipe_item()` for a hovered recipe) and
+adds the recipe `catalog.pin_recipe()` picks, or a collect entry when it picks none. If the target
+makes no item at all (for example a fluid-only recipe), it reports `hsl.cannot-not-item`.
 
 ### GUI
 
@@ -252,16 +272,20 @@ all (for example a fluid-only recipe), it reports `hsl.cannot-not-item`.
 
 ### Refresh model
 
-Changes are batched: events only set `storage.players[i].dirty = true`. Then
-`on_nth_tick(10)` re-renders dirty players whose window is visible and who are connected.
-Actions the player triggers (pin, button clicks, unfolding) refresh that player right away and
-mark the other players sharing the list as dirty (`mark_key_dirty`).
+Changes are batched. `on_nth_tick(10)` re-renders connected players with a visible window when
+either:
+
+* `storage.players[i].dirty` is set (inventory, research, force or share-mode changes), or
+* their list's `version` differs from the `list_version` their window last showed. Every list
+  change bumps `version`, so everyone sharing a list sees changes without anybody marking them.
+
+Actions the player triggers (pin, button clicks, unfolding) also refresh that player right away.
 
 ### Events
 
 | Event | Handling |
 | --- | --- |
-| `on_init` / `on_configuration_changed` | Init storage, migrate 0.5.x data (`storage.hsl`), prune entries/unfold state whose prototypes vanished, `sync_list_mode()` (shared ↔ personal lists), rebuild every GUI |
+| `on_init` / `on_configuration_changed` | Init storage, migrate 0.5.x data (`storage.hsl`), `lists.prune()` (entries/unfold state whose prototypes vanished), `sync_list_mode()` (shared ↔ personal lists), rebuild every GUI |
 | custom inputs `hsl-pin-under-cursor` / `hsl-pin-five` / `hsl-unpin-under-cursor` | `pin_target(player, target, +1 / +5 / −1)` |
 | custom input `hsl-toggle-window` | `toggle_window` |
 | `on_gui_click`, `on_gui_checked_state_changed`, `on_gui_location_changed` | Tag-based dispatch; remember the window position |
@@ -280,7 +304,7 @@ in `defines.events`.
 ### Multiplayer and desync rules
 
 * All persistent state lives in `storage`. The only file-level caches are the prototype-only
-  hand-craft and machine indexes (see above).
+  caches in `scripts/catalog.lua` (see above).
 * Nothing depends on translated text or on table addresses. Sorting uses prototype `order`
   strings and names.
 * GUI is part of the game state, so it's only built from deterministic data.
@@ -300,9 +324,11 @@ which is the fallback language.
 ### Tests (FactorioTest)
 
 The tests use [FactorioTest](https://github.com/GlassBricks/FactorioTest) and live in `tests/`.
-At the end of `control.lua`, and **only** when the `factorio-test` mod is active, the file-level
-locals are exported as the global `HSL_TEST` and the test files are registered. Normal games
-never reach that code.
+At the end of `control.lua`, and **only** when the `factorio-test` mod is active, the global
+`HSL_TEST` is set and the test files are registered. Normal games never reach that code.
+`HSL_TEST` holds the `catalog` and `lists` modules (`H.catalog`, `H.lists` in the tests) and the
+`control.lua` locals the tests need. Test through the modules' functions rather than their
+internal tables.
 
 ```sh
 npm install
@@ -320,13 +346,13 @@ Results go to the console and `factorio-test-data-dir/test-results.json`.
 | --- | --- |
 | `tests/helpers.lua` | plain-`assert` helpers, a test force with all recipes unlocked, a mock player, `H.isolate()` (snapshots `storage` and the share setting around every test) |
 | `tests/candidates.lua` | `product_amount`, `make_candidates`, `ceil_crafts`, `format_amount` |
-| `tests/lists.lua` | `entry_id`, `add_to_entries`, `change_entry_count` |
+| `tests/lists.lua` | entry ids, adding, counts, `set_recipe`, `version` bumps |
 | `tests/storage.lua` | list keys and sharing, merging, pruning, migration |
 | `tests/smoke.lua` | `compute_plan` and unfolding over **every** item, for any mod set |
-| `tests/index.lua` | hand index, `find_recipe_for_item` reasons, `check_recipe` (not with Py) |
+| `tests/index.lua` | hand-craftability and recipe selection: `hand_recipe` reasons, `check_hand_recipe`, `pin_recipe` cases, `default_recipe` (not with Py) |
 | `tests/plan.lua` | `compute_plan` numbers, inventory credit, locked recipes, sorting (not with Py) |
 | `tests/hover.lua` | hover resolution and pinning (not with Py) |
-| `tests/unfold.lua` | machine index, unfolding, right-click recipe cycling (not with Py) |
+| `tests/unfold.lua` | machines, unfolding, right-click recipe cycling (not with Py) |
 | `tests/pyanodons.lua` | `allow_decomposition = false` (Py only) |
 | `tests/player.lua` | window and crafting with a real player |
 
@@ -353,8 +379,9 @@ Space Age, with the latest stable headless server. It needs the repository secre
 
 ### Known limitations / ideas
 
-* Which recipe gets picked for a hand-crafted intermediate is a heuristic (see the hand-craft
-  index). Right-click switching only affects unfolding, not the hand-craft calculation.
+* Which recipe gets picked for a hand-crafted intermediate is a heuristic (see Recipe
+  selection). Right-click switching never changes the hand-craft calculation, but the next pin of
+  a machine-made item uses the chosen recipe.
 * Unfolding never changes the Collect totals (by design). To collect an input instead of the
   finished item, pin the input with `P`.
 * Fluids in unfolded recipes are shown with their amounts but can't be unfolded further.

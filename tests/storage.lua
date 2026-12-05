@@ -3,36 +3,37 @@
 
 local H = require("__handcraft-shopping-list__/tests/helpers")
 local api = H.api
+local lists = H.lists
 
 H.isolate()
 
-describe("list_key", function()
+describe("lists.key", function()
   test("personal list by default, force list when hsl-share-list is on", function()
     local player = H.mock_player()
     settings.global["hsl-share-list"] = {value = false}
-    H.eq(api.list_key(player), "player-" .. H.MOCK_INDEX)
+    H.eq(lists.key(player), "player-" .. H.MOCK_INDEX)
     settings.global["hsl-share-list"] = {value = true}
-    H.eq(api.list_key(player), "force-" .. player.force.index)
+    H.eq(lists.key(player), "force-" .. player.force.index)
   end)
 
-  test("get_list creates a list with all fields", function()
-    local list = api.get_list("hsl-test-key")
+  test("lists.get creates a list with all fields", function()
+    local list = lists.get("hsl-test-key")
     H.eq(list, {entries = {}, unfolded = {}, recipe_choice = {}})
     H.truthy(storage.lists["hsl-test-key"] == list, "stored")
   end)
 end)
 
-describe("merge_list_into", function()
+describe("lists.merge", function()
   test("adds counts, unions unfolded items and keeps the target's recipe choice", function()
     local source = {
       entries = {{item = "iron-gear-wheel", recipe = "iron-gear-wheel", count = 2}, {item = "iron-plate", count = 5}},
       unfolded = {["iron-plate"] = true},
       recipe_choice = {["iron-plate"] = "a", ["copper-plate"] = "b"},
     }
-    local target = api.get_list("hsl-test-target")
+    local target = lists.get("hsl-test-target")
     target.entries = {{item = "iron-gear-wheel", recipe = "iron-gear-wheel", count = 1}}
     target.recipe_choice = {["iron-plate"] = "keep"}
-    api.merge_list_into(source, target)
+    lists.merge(source, target)
     H.eq(target.entries, {
       {item = "iron-gear-wheel", recipe = "iron-gear-wheel", count = 3},
       {item = "iron-plate", count = 5},
@@ -42,9 +43,9 @@ describe("merge_list_into", function()
   end)
 end)
 
-describe("prune_lists", function()
+describe("lists.prune", function()
   test("drops vanished items and empty counts, replaces vanished recipes, merges duplicates", function()
-    local list = api.get_list("hsl-test-prune")
+    local list = lists.get("hsl-test-prune")
     list.entries = {
       {item = "hsl-no-such-item", count = 3},
       {item = "iron-plate", count = 0},
@@ -55,7 +56,7 @@ describe("prune_lists", function()
     list.unfolded = {["iron-plate"] = true, ["hsl-no-such-item"] = true}
     list.recipe_choice = {["iron-plate"] = "hsl-no-such-recipe", ["hsl-no-such-item"] = "iron-plate"}
 
-    api.prune_lists()
+    lists.prune()
 
     local by_item = {}
     for _, entry in ipairs(list.entries) do by_item[entry.item] = entry end
@@ -66,6 +67,16 @@ describe("prune_lists", function()
     H.truthy(gear.recipe == nil or prototypes.recipe[gear.recipe] ~= nil, "gear recipe replaced or turned into collect")
     H.eq(list.unfolded, {["iron-plate"] = true}, "unfolded")
     H.eq(list.recipe_choice, {}, "recipe_choice")
+  end)
+end)
+
+describe("lists.prune replacement recipes", function()
+  test("an item without a hand recipe gets its machine recipe", function()
+    if script.active_mods["pycoalprocessing"] then return end -- base-game recipe names
+    local list = lists.get("hsl-test-prune-machine")
+    list.entries = {{item = "iron-plate", recipe = "hsl-no-such-recipe", count = 2}}
+    lists.prune()
+    H.eq(list.entries, {{item = "iron-plate", recipe = "iron-plate", count = 2}})
   end)
 end)
 
@@ -80,7 +91,7 @@ describe("sync_list_mode", function()
 
   test("switching sharing off hands a force list out once", function()
     local force = H.force()
-    local shared = api.get_list("force-" .. force.index)
+    local shared = lists.get("force-" .. force.index)
     shared.entries = {{item = "iron-plate", count = 1}}
     settings.global["hsl-share-list"] = {value = false}
     api.sync_list_mode()
