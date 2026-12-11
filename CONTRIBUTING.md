@@ -353,6 +353,7 @@ Results go to the console and `factorio-test-data-dir/test-results.json`.
 | `tests/plan.lua` | `compute_plan` numbers, inventory credit, locked recipes, sorting (not with Py) |
 | `tests/hover.lua` | hover resolution and pinning (not with Py) |
 | `tests/unfold.lua` | machines, unfolding, right-click recipe cycling (not with Py) |
+| `tests/requests.lua` | logistic request section: amounts, updates, toggle off, other sections untouched (not with Py) |
 | `tests/pyanodons.lua` | `allow_decomposition = false` (Py only) |
 | `tests/player.lua` | window and crafting with a real player |
 

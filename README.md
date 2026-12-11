@@ -75,6 +75,11 @@ the top of the window.
   the list is shared).
 * **Crafted along the way** (optional checkbox): the intermediates that get hand-crafted, and how
   many come from your inventory.
+* **Request via logistics** (optional checkbox, per player, default off): keeps a personal
+  logistic request for everything on the Collect list (the full amount, normal quality), so robots
+  bring it to you. It lives in its own section, the logistic group "Shopping list - <your name>",
+  and your other requests are left alone. It stays up to date while the window is closed. Untick
+  it to remove the section. Needs a character and personal logistics.
 * **Craft all** queues everything that is hand-craftable right now. **Clear** needs Ctrl+click.
 
 ### Settings

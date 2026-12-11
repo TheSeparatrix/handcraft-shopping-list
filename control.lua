@@ -45,7 +45,8 @@ local lists = require("scripts.lists")     -- the shopping lists (storage.lists)
 --------------------------------------------------------------------------------------------
 -- Player state
 --------------------------------------------------------------------------------------------
--- storage.players[idx] = {visible, dirty, location, show_intermediates, open = {[entry_id] = true},
+-- storage.players[idx] = {visible, dirty, location, show_intermediates, request_logistics,
+--                         open = {[entry_id] = true},
 --                         message = {text, tick, error}, tracked = {[recipe] = {...}},
 --                         list_version}
 -- The shopping lists themselves live in storage.lists (scripts/lists.lua).
@@ -671,6 +672,9 @@ local function create_window(player)
   pusher.style.horizontally_stretchable = true
   footer.add{type = "checkbox", name = "hsl_show_intermediates", caption = {"hsl.show-intermediates"},
     state = d.show_intermediates == true, tags = {hsl_action = "show_intermediates"}}
+  add(footer, {type = "checkbox", name = "hsl_request_logistics", caption = {"hsl.request-logistics"},
+    tooltip = {"hsl.request-logistics-tooltip"}, state = d.request_logistics == true,
+    tags = {hsl_action = "request_logistics"}}).style.left_margin = 8
   return frame
 end
 
@@ -1004,6 +1008,51 @@ local function render_message(player, body)
   label.style.bottom_margin = 4
 end
 
+--------------------------------------------------------------------------------------------
+-- Logistic requests (optional, per player)
+--------------------------------------------------------------------------------------------
+-- The mod owns one section of the character's requester point, in a logistic group named per
+-- player (named groups are shared across the force). Other sections are never touched.
+
+local function request_group(player)
+  return "Shopping list - " .. player.name
+end
+
+local function find_request_section(player)
+  local character = player.character
+  if not (character and character.valid) then return nil end
+  local point = character.get_requester_point()
+  if not point then return nil end
+  local name = request_group(player)
+  for _, section in pairs(point.sections) do
+    if section.group == name then return section, point end
+  end
+  return nil, point
+end
+
+-- Requests every item on the Collect list (min = need, normal quality). plan nil = empty list.
+-- Without a character or personal logistics nothing happens; the next refresh catches up.
+local function sync_requests(player, plan)
+  if not pdata(player.index).request_logistics then return end
+  local section, point = find_request_section(player)
+  if not point then return end
+  section = section or point.add_section(request_group(player))
+  if not section then return end
+  local filters = {}
+  for _, row in ipairs(plan and plan.raws or EMPTY) do
+    filters[#filters + 1] = {value = {type = "item", name = row.name, quality = "normal", comparator = "="},
+      min = row.need}
+  end
+  section.filters = filters
+end
+
+local function remove_requests(player)
+  local section, point = find_request_section(player)
+  if section then point.remove_section(section.index) end
+  local name = request_group(player)
+  if player.force.get_logistic_group(name) then player.force.delete_logistic_group(name) end
+end
+
 refresh = function(player)
   local d = pdata(player.index)
   local frame = get_window(player)
@@ -1019,6 +1068,7 @@ refresh = function(player)
   footer.hsl_craft_all.enabled = #entries > 0
   footer.hsl_clear.enabled = #entries > 0
   footer.hsl_show_intermediates.state = d.show_intermediates == true
+  footer.hsl_request_logistics.state = d.request_logistics == true
 
   render_message(player, body)
 
@@ -1026,11 +1076,13 @@ refresh = function(player)
     local label = body.add{type = "label", caption = {"hsl.empty"}}
     label.style.single_line = false
     label.style.maximal_width = 450
+    sync_requests(player, nil)
     return
   end
 
   local ctx = make_view_ctx(player, list)
   local plan = compute_plan(player, entries)
+  sync_requests(player, plan)
   render_targets(player, ctx, body, plan)
   body.add{type = "line"}.style.top_margin = 4
   render_raws(ctx, body, plan)
@@ -1291,10 +1343,16 @@ end)
 
 script.on_event(defines.events.on_gui_checked_state_changed, function(event)
   local element = event.element
-  if not (element and element.valid and element.tags and element.tags.hsl_action == "show_intermediates") then return end
+  local action = element and element.valid and element.tags and element.tags.hsl_action
+  if action ~= "show_intermediates" and action ~= "request_logistics" then return end
   local player = game.get_player(event.player_index)
   if not player then return end
-  pdata(player.index).show_intermediates = element.state
+  if action == "show_intermediates" then
+    pdata(player.index).show_intermediates = element.state
+  else
+    pdata(player.index).request_logistics = element.state
+    if not element.state then remove_requests(player) end
+  end
   refresh(player)
 end)
 
@@ -1405,10 +1463,20 @@ script.on_nth_tick(REFRESH_INTERVAL, function(event)
       d.message = nil
       d.dirty = true
     end
-    if d.visible then
+    if d.visible or d.request_logistics then
       local player = game.get_player(player_index)
-      if player and player.connected and (d.dirty or d.list_version ~= lists.of(player).version) then
-        refresh(player)
+      if player and player.connected then
+        local list = lists.of(player)
+        if d.dirty or d.list_version ~= list.version then
+          if d.visible then
+            refresh(player)
+          else
+            -- Window hidden: keep the logistic requests up to date anyway.
+            d.dirty = false
+            d.list_version = list.version
+            sync_requests(player, #list.entries > 0 and compute_plan(player, list.entries) or nil)
+          end
+        end
       end
     end
   end
@@ -1452,6 +1520,10 @@ if script.active_mods["factorio-test"] then
     show_window = show_window,
     hide_window = hide_window,
     get_window = get_window,
+    -- logistic requests
+    sync_requests = sync_requests,
+    remove_requests = remove_requests,
+    find_request_section = find_request_section,
   }
 
   local files = {
@@ -1468,6 +1540,7 @@ if script.active_mods["factorio-test"] then
     files[#files + 1] = "tests/hover"
     files[#files + 1] = "tests/plan"
     files[#files + 1] = "tests/unfold"
+    files[#files + 1] = "tests/requests"
   end
   -- Needs a connected player; skips itself in headless runs.
   files[#files + 1] = "tests/player"
